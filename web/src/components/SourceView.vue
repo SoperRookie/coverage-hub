@@ -42,10 +42,10 @@ onMounted(() => load(false));
       <a v-if="view.reportUrl" class="plain" :href="view.reportUrl" target="_blank">在 JaCoCo 报告里看</a>
     </div>
     <div v-if="!view.sourceFound" class="muted note">
-      hub 上没有 {{ view.sourceVersion || "这一版" }} 的源码：构建流水线没跑 <code>upload-sources</code>，或这份归档早于 hub 开始保存源码。只列行号：
+      hub 上没有 {{ view.sourceVersion || "这一版" }} 的源码：构建流水线没跑 <code>sync-sources</code>，或这份归档早于 hub 开始保存源码。只列行号：
     </div>
     <div v-else-if="!view.fullAvailable" class="muted note">
-      只有结算时存下的新增行附近片段 —— {{ view.sourceVersion || "这一版" }} 没传过源码（<code>upload-sources</code>），看不了全文。
+      只有结算时存下的新增行附近片段 —— {{ view.sourceVersion || "这一版" }} 缺少源码快照（<code>sync-sources</code>），看不了全文。
     </div>
     <table class="code">
       <tbody>

@@ -1,0 +1,6 @@
+# 本目录只存示例和启动文件
+.env
+hub.env
+*.pem
+*.key
+id_ed25519

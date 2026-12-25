@@ -38,8 +38,13 @@ onMounted(async () => {
 watch(() => route.fullPath, loadProjects);
 
 const current = computed(() => projects.value.find((p) => p.name === nav.project) ?? null);
+const inInsights = computed(() => route.name === "insights");
+function insightPath(project: string) {
+  return !project || project === HOME ? "/insights" : `/insights/${encodeURIComponent(project)}`;
+}
 function onSelect(value: string) {
-  if (value === HOME) router.push("/");
+  if (inInsights.value) router.push(insightPath(value));
+  else if (value === HOME) router.push("/");
   else if (value === UNASSIGNED) router.push("/unassigned");
   else router.push(`/projects/${encodeURIComponent(value)}`);
 }
@@ -104,6 +109,8 @@ function onError(err: unknown): boolean {
         <router-link v-if="current" :to="`/projects/${encodeURIComponent(current.name)}/report`"
                      :class="{ active: route.path.endsWith('/report') }">项目报表</router-link>
         <router-link v-if="unassignedCount" to="/unassigned" :class="{ active: route.path === '/unassigned' }">未分组服务<span class="count">{{ unassignedCount }}</span></router-link>
+        <router-link :to="inInsights ? route.fullPath : insightPath(nav.project)" :class="{ active: inInsights }">测试洞察</router-link>
+        <router-link to="/settings" :class="{ active: route.path === '/settings' }">系统设置</router-link>
       </nav>
 
       <div class="foot">

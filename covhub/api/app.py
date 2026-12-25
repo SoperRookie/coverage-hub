@@ -6,7 +6,9 @@ lifespan 里做的事和 1.x 的 cmd_serve 一样：建库、渲染看板、起 
 """
 
 import contextlib
+import inspect
 import threading
+from urllib.parse import urlencode
 
 from fastapi import FastAPI
 from starlette.middleware.gzip import GZipMiddleware
@@ -15,8 +17,9 @@ from .. import __version__, config
 from ..collector import PushCollector, get_collector, set_collector
 from ..db import engine
 from ..logbuf import log
-from ..runtime import load_runtime, prepare_database
+from ..runtime import load_runtime
 from ..watch import watch_loop
+from . import routes_insights, routes_settings
 from . import docs, routes_build, routes_control, routes_projects, routes_services, routes_view, static
 from .responses import PrettyJSONResponse, install_handlers
 
@@ -77,8 +80,8 @@ def _log_web_mode(cfg, port):
 def create_app(cfg_path, *, with_watch=False, interval=None):
     @contextlib.asynccontextmanager
     async def lifespan(app):
-        cfg = config.load_config(cfg_path)
-        url = prepare_database(cfg)
+        cfg = load_runtime(cfg_path)
+        url = config.resolve_database_url(cfg)
         log("数据库：%s" % config.describe_database_url(url))
         _retire_legacy_dashboard(cfg["dataDir"])
 
@@ -110,12 +113,15 @@ def create_app(cfg_path, *, with_watch=False, interval=None):
                "    [未设置 serve.token：写接口与 data/ 整个目录都对外敞开]"))
         _log_web_mode(cfg, port)
         try:
+            routes_insights.setup(app)
             yield
         finally:
             stop.set()
             if get_collector() is not None:
                 get_collector().stop()
                 set_collector(None)
+            if hasattr(app.state, "insight_pool"):
+                app.state.insight_pool.shutdown()
             engine.dispose()
 
     app = FastAPI(
@@ -142,7 +148,10 @@ def create_app(cfg_path, *, with_watch=False, interval=None):
         # 静态目录不记；health 会被反复轮询，也不记
         path = request.url.path
         if path.startswith("/api/") and path not in OPEN_ROUTES:
-            shown = path + ("?" + request.url.query if request.url.query else "")
+            # multi_items 先解码参数名，重复、百分号编码的 token 也要全部去掉。
+            query = urlencode([(k, v) for k, v in request.query_params.multi_items()
+                               if k.casefold() != "token"])
+            shown = path + ("?" + query if query else "")
             log("%s %s -> %d" % (request.method, shown, response.status_code))
         return response
 
@@ -153,6 +162,8 @@ def create_app(cfg_path, *, with_watch=False, interval=None):
     app.include_router(routes_services.import_router)
     app.include_router(routes_projects.router)
     app.include_router(routes_build.router)
+    app.include_router(routes_settings.router)
+    app.include_router(routes_insights.router)
     app.include_router(routes_view.router)
     app.include_router(docs.router)
     app.include_router(static.router)        # 兜底，必须最后挂
@@ -160,8 +171,9 @@ def create_app(cfg_path, *, with_watch=False, interval=None):
 
 
 def _gzip_exclusions():
-    """按内容类型跳过压缩的参数。starlette 0.48 之前的 GZipMiddleware 没有这个参数（内网机器上
-    装的往往就是老版本），那就什么都压 —— 多耗点 CPU，不影响正确性。"""
+    """部分 Starlette 版本已有排除列表常量，但中间件尚未开放同名参数。"""
+    if "exclude_content_types" not in inspect.signature(GZipMiddleware).parameters:
+        return {}
     try:
         from starlette.middleware.gzip import DEFAULT_EXCLUDED_CONTENT_TYPES
     except ImportError:

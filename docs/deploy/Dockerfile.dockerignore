@@ -1,0 +1,21 @@
+# 只把运行所需文件送到构建器，排除真实配置、密钥、数据库、业务源码和仓库镜像
+**
+!pyproject.toml
+!README.md
+!covhub.py
+!covhub/
+!covhub/**
+!lib/
+lib/*
+!lib/jacocoagent.jar
+!lib/jacococli.jar
+!lib/covhub-agent.jar
+!web/
+web/*
+!web/dist/
+!web/dist/**
+**/__pycache__/
+**/*.pyc
+**/.DS_Store
+**/.env
+**/.git/

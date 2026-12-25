@@ -27,7 +27,8 @@ const TABS: Tab[] = ["overview", "inc", "versions", "compare", "unit", "config"]
 // 页签也进 URL（?tab=compare），对比页能直接贴给别人
 const tab = ref<Tab>(TABS.includes(route.query.tab as Tab) ? (route.query.tab as Tab) : "overview");
 watch(tab, (t) => router.replace({ query: { ...route.query, tab: t === "overview" ? undefined : t } }));
-const incTab = ref<"runtime" | "unit">("runtime");
+const incTab = ref<"runtime" | "unit">(route.query.kind === "unit" ? "unit" : "runtime");
+watch(incTab, (kind) => router.replace({ query: { ...route.query, kind: kind === "unit" ? kind : undefined } }));
 const nav = inject<Nav>("nav")!;
 
 // 看哪个版本：query 里的 v 是归档目录名（如 1.4.2 / 1.4.2-2），没有就是当前周期。
@@ -180,6 +181,19 @@ const crumbs = computed(() => [
   d.value?.project ? { label: d.value.project, to: `/projects/${encodeURIComponent(d.value.project)}` } : { label: "未分组", to: "/unassigned" },
   { label: props.name },
 ]);
+
+function inspectImpact(file?: string) {
+  if (!d.value) return;
+  const { project, viewingVersion, diff } = d.value;
+  const inc = d.value[incTab.value].incremental;
+  const head = inc?.version ?? (incTab.value === "unit" ? d.value.unit.latest?.version : viewingVersion?.version ?? d.value.version);
+  router.push({
+    name: "insights", params: { project: project || "__unassigned", tab: "impact" },
+    query: { service: props.name, head: head || undefined, file,
+      archive: incTab.value === "runtime" ? viewingVersion?.dir : undefined,
+      base: diff && diff.version === head && diff.origin === "sources" ? diff.base : undefined },
+  });
+}
 </script>
 
 <template>
@@ -194,6 +208,7 @@ const crumbs = computed(() => [
       </template>
     </template>
     <template #actions>
+      <router-link v-if="d?.project" :to="{name:'insights',params:{project:d.project,tab:'graph'},query:{focus:name}}">服务调用图 ↗</router-link>
       <el-select v-if="d" :model-value="version ?? CURRENT" size="small" style="width: 250px" class="no-print" @change="switchVersion">
         <el-option :value="CURRENT" label="当前周期" />
         <el-option v-for="a in d.runtime.archives" :key="a.dir" :value="a.dir" :label="archiveLabel(a)" />
@@ -266,33 +281,35 @@ const crumbs = computed(() => [
         <div class="card-head"><h2>数据来源</h2></div>
         <div class="card-body sub" style="font-size: 12px; line-height: 1.8">
           <div>运行时数据来自被测进程的真实执行；单测数据来自构建流水线传上来的 jacoco.xml。</div>
-          <div>「新增代码」指本版本相对基线版本新增的行（hub 比对两版上传的源码生成 diff，流水线也可以自己传 git diff），分母只算 JaCoCo 有探针的行（空行、注释、import 不计）。</div>
+          <div>「新增代码」指本版本相对基线版本新增的行（hub 比对两版同步的源码生成 diff，流水线也可以自己传 git diff），分母只算 JaCoCo 有探针的行（空行、注释、import 不计）。</div>
           <div v-if="d.diff">
             {{ viewingHistory ? "这一版" : "当前" }}的 diff：版本 <span class="mono">{{ d.diff.version }}</span>，基线 <span class="mono">{{ d.diff.base }}</span>，{{ d.diff.files }} 个源码文件 {{ d.diff.addedLines }} 行新增，{{ when(d.diff.at) }}{{ d.diff.origin === "sources" ? " 由 hub 比对源码生成" : " 由流水线上传" }}。
           </div>
           <div v-else-if="d.runtime.incremental?.version || d.version">
-            版本 <span class="mono">{{ d.runtime.incremental?.version || d.version }}</span> 还没有 diff —— 构建流水线里加一步 <code>covhub-client.sh upload-sources</code>（上传这一版源码，hub 自己和基线版本比对）。
+            版本 <span class="mono">{{ d.runtime.incremental?.version || d.version }}</span> 还没有 diff —— 构建流水线里加一步 <code>covhub-client.sh sync-sources</code>（通知 Hub 拉取这一版源码，hub 自己和基线版本比对）。
           </div>
-          <div v-else>还没有收到这个服务的 diff —— 构建流水线里加一步 <code>covhub-client.sh upload-sources</code>，并给服务配上 version（retarget）。</div>
+          <div v-else>还没有收到这个服务的 diff —— 构建流水线里加一步 <code>covhub-client.sh sync-sources</code>，并给服务配上 version（retarget）。</div>
         </div>
       </div>
     </template>
 
     <!-- 新增代码 -->
     <div v-if="tab === 'inc' || printAll" class="card">
-      <div class="card-head">
+      <div class="card-head" style="flex-wrap: wrap">
         <h2>新增代码明细</h2>
         <el-radio-group v-model="incTab" size="small">
           <el-radio-button value="runtime">运行时</el-radio-button>
           <el-radio-button value="unit">单测</el-radio-button>
         </el-radio-group>
         <span class="hint">点开一行看源码与逐行执行状态</span>
-        <span v-if="!d.runtime.sourcesUploaded" class="hint">· {{ noVersion ? "服务没配 version（retarget 后才能按版本找源码）" : (viewingHistory ? "这一版" : "当前版本") + "没传源码（upload-sources）" }}，看不了全文，JaCoCo 报告也只到方法级</span>
+        <span v-if="!d.runtime.sourcesUploaded" class="hint">· {{ noVersion ? "服务没配 version（retarget 后才能按版本找源码）" : (viewingHistory ? "这一版" : "当前版本") + "源码未同步（sync-sources）" }}，看不了全文，JaCoCo 报告也只到方法级</span>
+        <span class="spacer"></span>
+        <el-button class="no-print" size="small" type="primary" plain @click="inspectImpact()">分析影响</el-button>
       </div>
       <div class="card-body">
-        <IncrementalTable v-if="incTab === 'runtime'" :view="d.runtime.incremental" :service="name" kind="runtime" :version="version" :on-error="onError"
+        <IncrementalTable v-if="incTab === 'runtime'" :view="d.runtime.incremental" :service="name" kind="runtime" :version="version" :on-error="onError" @inspect="inspectImpact"
                           :empty="viewingHistory ? '这一版归档里没有新增代码的覆盖明细（结算时还没有它的 diff）。' : '当前周期没有新增代码的覆盖明细（没有这一版的 diff，或还没采集过）。'" />
-        <IncrementalTable v-else :view="d.unit.incremental" :service="name" kind="unit" :version="version" :on-error="onError"
+        <IncrementalTable v-else :view="d.unit.incremental" :service="name" kind="unit" :version="version" :on-error="onError" @inspect="inspectImpact"
                           empty="没有单测的新增代码明细（还没收到这一版的单测报告或 diff）。" />
       </div>
     </div>
@@ -349,7 +366,7 @@ const crumbs = computed(() => [
           <el-descriptions-item label="excludes"><span class="mono">{{ (d.config.excludes as string[]).join("  ") || "—" }}</span></el-descriptions-item>
           <el-descriptions-item label="reportExcludes"><span class="mono">{{ (d.config.reportExcludes as string[]).join("  ") || "—" }}</span></el-descriptions-item>
           <el-descriptions-item label="classfiles"><span class="mono">{{ (d.config.classfiles as string[]).join("  ") || "—" }}</span></el-descriptions-item>
-          <el-descriptions-item label="源码"><span>{{ d.runtime.sourcesUploaded ? "这一版已上传（upload-sources）" : noVersion ? "服务没配 version，无法按版本找源码" : "这一版没上传" }}</span></el-descriptions-item>
+          <el-descriptions-item label="源码"><span>{{ d.runtime.sourcesUploaded ? "这一版已同步" : noVersion ? "服务没配 version，无法按版本找源码" : "这一版未同步" }}</span></el-descriptions-item>
           <el-descriptions-item label="sourcefiles"><span class="mono">{{ (d.config.sourcefiles as string[]).join("  ") || "—" }}</span></el-descriptions-item>
           <el-descriptions-item label="classDumpDir"><span class="mono">{{ d.config.classDumpDir || "—" }}</span></el-descriptions-item>
         </el-descriptions>

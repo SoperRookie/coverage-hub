@@ -28,6 +28,15 @@ class Base(DeclarativeBase):
     metadata = MetaData(naming_convention=NAMING)
 
 
+class HubSetting(Base):
+    __tablename__ = "hub_settings"
+
+    key: Mapped[str] = mapped_column(String(80), primary_key=True)
+    service_id: Mapped[int | None] = mapped_column(ForeignKey("services.id", ondelete="CASCADE"))
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    value: Mapped[dict] = mapped_column(JSON, nullable=False)
+
+
 def _now():
     return datetime.now().replace(microsecond=0)
 
@@ -267,3 +276,43 @@ class Diff(Base):
     origin: Mapped[str] = mapped_column(String(20), nullable=False, default="upload", server_default="upload")
 
     __table_args__ = (UniqueConstraint("service_id", "version", name="uq_diffs_service_version"),)
+
+
+class InsightJob(Base):
+    """任务归属服务。大图、源码和覆盖率保存在静态服务不可达的快照目录。"""
+    __tablename__ = "insight_jobs"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    service_id: Mapped[int] = mapped_column(ForeignKey("services.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    kind: Mapped[str] = mapped_column(String(12))
+    status: Mapped[str] = mapped_column(String(12), default="queued")
+    head: Mapped[str] = mapped_column(String(100))
+    base: Mapped[str | None] = mapped_column(String(100))
+    scan_id: Mapped[str | None] = mapped_column(String(32))
+    engine: Mapped[str | None] = mapped_column(String(80))
+    runner_id: Mapped[str | None] = mapped_column(String(80))
+    lease: Mapped[str | None] = mapped_column(String(64))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime)
+    error: Mapped[str | None] = mapped_column(Text)
+    params: Mapped[dict] = mapped_column(JSON)
+
+    __table_args__ = (
+        Index("ix_insight_jobs_service_time", "service_id", "created_at"),
+        Index("ix_insight_jobs_runner_status", "runner_id", "status"),
+    )
+
+
+class InsightPoint(Base):
+    __tablename__ = "insight_points"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    job_id: Mapped[str] = mapped_column(ForeignKey("insight_jobs.id", ondelete="CASCADE"))
+    scan_id: Mapped[str] = mapped_column(String(32))
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    status: Mapped[str] = mapped_column(String(12), default="pending")
+    detail: Mapped[dict] = mapped_column(JSON)
+    history: Mapped[list] = mapped_column(JSON, default=list)
+
+    __table_args__ = (Index("ix_insight_points_scan", "scan_id"),
+                      Index("ix_insight_points_job", "job_id"))

@@ -94,13 +94,16 @@ def test_report_untouched_when_short(tmp_path, fake_cli, monkeypatch):
 SAMPLES = sorted(glob.glob(os.path.join(ROOT, "data", "*", "exec", "*.exec")))[:6]
 
 
-@pytest.mark.skipif(not shutil.which("java") or len(SAMPLES) < 3, reason="需要 java 与 data/ 下的 exec 样本")
-def test_batched_merge_matches_single_merge(tmp_path, monkeypatch):
+@pytest.mark.skipif(not shutil.which("java"), reason="需要 java")
+def test_batched_merge_matches_single_merge(tmp_path, monkeypatch, request):
+    samples = SAMPLES
+    if len(samples) < 3:
+        samples = sorted(str(p) for p in request.getfixturevalue("jacoco_sample").glob("*.exec"))
     whole = str(tmp_path / "whole.exec")
-    jacoco.run_cli(CFG, ["merge"] + SAMPLES + ["--destfile", whole])
+    jacoco.run_cli(CFG, ["merge"] + samples + ["--destfile", whole])
     # 阈值压到刚好一次只放得下一两个文件，逼它走滚动合并
-    monkeypatch.setattr(jacoco, "MAX_CMDLINE", _cmdline(["merge", whole, SAMPLES[0], SAMPLES[1], "--destfile", whole + ".part"]))
+    monkeypatch.setattr(jacoco, "MAX_CMDLINE", _cmdline(["merge", whole, *samples[:2], "--destfile", whole + ".part"]))
     rolled = str(tmp_path / "rolled.exec")
-    jacoco.merge_execs(CFG, SAMPLES, rolled)
+    jacoco.merge_execs(CFG, samples, rolled)
     assert open(rolled, "rb").read() == open(whole, "rb").read()
 

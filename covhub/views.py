@@ -295,14 +295,17 @@ def _report_page(report_file):
     return "%s/%s.html" % (pkg.replace("/", ".") if pkg else "default", name)
 
 
-def _recompute_entry(cfg, svc, where, version, path):
+def _recompute_entry(cfg, svc, where, version, path, unit=None):
     from . import incremental as inc
     xml = os.path.join(svc_dir(cfg, svc), where, "jacoco.xml")
     lines = build.load_diff_lines(cfg, svc, version) if version else None
     if lines is None or not os.path.isfile(xml):
         return None
     try:
-        fresh = inc.compute(lines, inc.parse_jacoco(xml)["files"])
+        files = build.unit_files(xml, unit) if unit else inc.parse_jacoco(xml)["files"]
+        if files is None:
+            return None
+        fresh = inc.compute(lines, files)
     except Exception:
         return None
     return fresh.get("files", {}).get(path)
@@ -317,6 +320,7 @@ def incremental_source(cfg, name, kind, path, context=3, version=None, full=Fals
     """
     svc = find_service(cfg, name)
     where = "current"
+    unit = None
     if kind == "unit":
         if version:
             archived = repo.archive_by_dir(name, "versions/%s" % safe_segment(version))
@@ -335,7 +339,7 @@ def incremental_source(cfg, name, kind, path, context=3, version=None, full=Fals
     if "added" not in entry:
         # 2.1 早期写的 incremental.json 只有 missed 没有 added / hit：用同目录的 jacoco.xml
         # 和还在磁盘上的 diff 现算一遍（只读，不回写 —— 回写走 recompute）
-        entry = _recompute_entry(cfg, svc, where, result.get("version"), path) or entry
+        entry = _recompute_entry(cfg, svc, where, result.get("version"), path, unit) or entry
     report_file = entry.get("reportFile") or path
     added = set(entry.get("added") or [])
     hits, missed = set(entry.get("hit") or []), set(entry.get("missed") or [])

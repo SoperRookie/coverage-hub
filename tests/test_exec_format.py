@@ -16,9 +16,10 @@ SAMPLES = sorted(glob.glob(os.path.join(ROOT, "data", "*", "exec", "*.exec"))
                  + glob.glob(os.path.join(ROOT, "data", "*", "versions", "*", "exec", "*.exec")))
 
 
-@pytest.mark.skipif(not SAMPLES, reason="data/ 下没有 exec 样本")
-@pytest.mark.parametrize("path", SAMPLES, ids=[os.path.relpath(p, ROOT) for p in SAMPLES])
-def test_roundtrip_is_byte_identical(path, tmp_path):
+@pytest.mark.parametrize("path", SAMPLES or [None], ids=[os.path.relpath(p, ROOT) for p in SAMPLES] or ["generated"])
+def test_roundtrip_is_byte_identical(path, tmp_path, request):
+    if path is None:
+        path = request.getfixturevalue("jacoco_sample") / "0.exec"
     sessions, execdata = read_exec_file(path)
     assert sessions, "样本里应至少有一条 SessionInfo"
     out = tmp_path / "rt.exec"

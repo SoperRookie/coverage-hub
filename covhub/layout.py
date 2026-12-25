@@ -1,7 +1,9 @@
 """数据目录布局。"""
 
+from contextlib import contextmanager
 import os
 import re
+import shutil
 
 from .errors import CovhubError
 
@@ -30,6 +32,36 @@ def ensure_dirs(cfg, svc):
     for sub in ("current", "exec", "versions", "classes", "artifacts", "unit", "diff"):
         os.makedirs(os.path.join(root, sub), exist_ok=True)
     return root
+
+
+@contextmanager
+def publish_directory(staged, dest):
+    """切换同一文件系统上的版本目录，后续入库失败时恢复旧目录。调用方持写锁。"""
+    parent, name = os.path.split(dest)
+    backup = os.path.join(parent, ".%s.previous" % name)
+    # 上次进程若在两次改名之间退出，先找回原件。备份在临时目录之外，
+    # 即便回滚本身遇到 I/O 错误，也不会被临时目录清理掉。
+    if os.path.exists(backup):
+        if not os.path.exists(dest):
+            os.replace(backup, dest)
+        else:
+            shutil.rmtree(backup)
+    had_previous = os.path.exists(dest)
+    if had_previous:
+        os.replace(dest, backup)
+    try:
+        os.replace(staged, dest)
+        try:
+            yield
+        except BaseException:
+            os.replace(dest, staged)
+            raise
+    except BaseException:
+        if had_previous:
+            os.replace(backup, dest)
+        raise
+    if had_previous:
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 _SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")

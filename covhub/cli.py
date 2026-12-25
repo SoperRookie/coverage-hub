@@ -477,6 +477,9 @@ def main():
         return cmd_init(args.config or ("covhub.json" if args.json else "covhub.yaml"), args)
 
     args.config = resolve_config_path(args.config)
+    if args.cmd == "openapi":
+        # 导出接口只需路由定义，避免访问运行库并触发迁移。
+        return cmd_openapi(None, args)
     try:
         if args.cmd == "db":
             # 结构维护命令自己管升级，不能被 load_runtime 的自动升级 / 校验抢先
@@ -499,7 +502,7 @@ def main():
         "diagnose": cmd_diagnose, "service": cmd_service, "project": cmd_project,
         "import": cmd_import, "export": cmd_export, "db": cmd_db, "unit-coverage": cmd_unit_coverage,
         "diff": cmd_diff, "recompute": cmd_recompute, "upload-sources": cmd_upload_sources,
-        "openapi": cmd_openapi, "watch": cmd_watch, "serve": cmd_serve,
+        "watch": cmd_watch, "serve": cmd_serve,
     }
     try:
         handlers[args.cmd](cfg, args)

@@ -12,14 +12,15 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
+export async function request<T>(path: string, init?: { method?: string; body?: unknown; signal?: AbortSignal }): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (init?.body !== undefined) headers["Content-Type"] = "application/json";
+  if (init?.body !== undefined && !(init.body instanceof Blob)) headers["Content-Type"] = "application/json";
   const resp = await fetch(path, {
     method: init?.method || "GET",
     credentials: "same-origin",
+    signal: init?.signal,
     headers,
-    body: init?.body !== undefined ? JSON.stringify(init.body) : undefined,
+    body: init?.body instanceof Blob ? init.body : JSON.stringify(init?.body),
   });
   let body: any = null;
   try {
@@ -202,7 +203,7 @@ export interface Detail extends StatusFields {
     breaks: BreakRow[];
     instances: { peer: string; since: string; last: string | null }[];
     incremental: IncView | null;
-    /** 这一版的源码传上来没有（upload-sources） */
+    /** 这一版的源码是否已同步（sync-sources） */
     sourcesUploaded: boolean;
     reportUrl: string | null;
     xmlUrl: string;

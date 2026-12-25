@@ -161,7 +161,7 @@ def detect_roots(base, encoding="UTF-8"):
     return sorted(roots)
 
 
-def store_sources(cfg, svc, version, src):
+def store_sources(cfg, svc, version, src, *, git_info=None):
     """把某个版本的源码（压缩包或目录）存到 sources/<version>/，整份替换。
 
     先解到临时目录再换上去：解到一半失败时，旧的那份还在。
@@ -170,6 +170,10 @@ def store_sources(cfg, svc, version, src):
     parent = os.path.join(svc_dir(cfg, svc), "sources")
     os.makedirs(parent, exist_ok=True)
     dest = os.path.join(parent, version)
+    if git_info is None and os.path.isfile(os.path.join(dest, ROOTS_FILE)):
+        with open(os.path.join(dest, ROOTS_FILE), encoding="utf-8") as f:
+            if json.load(f).get("git"):
+                raise CovhubError("该版本已绑定 Git 提交，手工上传请使用新版本号")
     tmp = os.path.join(parent, ".%s.tmp" % version)      # safe_segment 不允许 . 开头，撞不上版本目录
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
@@ -183,7 +187,7 @@ def store_sources(cfg, svc, version, src):
                               % " / ".join(SOURCE_EXTS))
         roots = detect_roots(tmp, svc.get("sourceEncoding", "UTF-8"))
         with open(os.path.join(tmp, ROOTS_FILE), "w", encoding="utf-8") as f:
-            json.dump({"version": version, "files": count, "roots": roots,
+            json.dump({"version": version, "files": count, "roots": roots, **({"git": git_info} if git_info else {}),
                        "uploadedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S")},
                       f, ensure_ascii=False, indent=2)
         shutil.rmtree(dest, ignore_errors=True)
@@ -217,6 +221,7 @@ def uploaded_versions(cfg, svc):
         except (OSError, ValueError):
             continue
         out.append({"version": name, "files": info.get("files", 0),
+                    **({"commit": info["git"]["commit"]} if isinstance(info.get("git"), dict) and "commit" in info["git"] else {}),
                     "uploadedAt": info.get("uploadedAt") or ""})
     out.sort(key=lambda v: (v["uploadedAt"], v["version"]), reverse=True)
     return out

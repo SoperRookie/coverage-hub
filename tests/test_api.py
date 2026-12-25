@@ -55,6 +55,26 @@ def test_token_three_sources(hub):
     assert hub.get("/api/status", headers={"X-Covhub-Token": "nope"}).status_code == 401
 
 
+def test_access_log_omits_all_token_values(hub, capsys):
+    capsys.readouterr()
+    assert hub.get("/api/services?token=first&ToKeN=second&%74oken=secret&project=shop").status_code == 200
+    assert hub.get("/api/services?token=wrong").status_code == 401
+    logs = capsys.readouterr().err
+    assert "project=shop" in logs and "401" in logs
+    assert all(value not in logs for value in ("first", "second", "secret", "wrong"))
+
+
+def test_gzip_legacy_constructor(monkeypatch):
+    from covhub.api import app
+
+    class LegacyGzip:
+        def __init__(self, app, minimum_size=500, compresslevel=9):
+            pass
+
+    monkeypatch.setattr(app, "GZipMiddleware", LegacyGzip)
+    assert app._gzip_exclusions() == {}
+
+
 def test_status_keeps_grep_friendly_format(hub):
     hub.post("/api/services", headers=H, json=PULL)
     r = hub.get("/api/status?service=svc", headers=H)
@@ -318,6 +338,92 @@ def test_build_inputs_diff_then_unit_xml(hub):
     assert r.status_code == 200 and r.json()["unit"]["pct"] == 100.0
 
 
+def test_multi_unit_result_tracks_partial_failure(hub):
+    hub.post("/api/services", headers=H, json=dict(PULL, version="v1"))
+    hub.post("/api/services", headers=H, json=dict(PULL, name="other"))
+    url = "/api/unit-coverage?services=svc,other"
+    partial = hub.post(url, headers=H, content=XML)
+    assert partial.status_code == 400 and partial.json()["ok"] is False
+    assert [r.get("ok", True) for r in partial.json()["results"]] == [True, False]
+    success = hub.post(url + "&version=v1", headers=H, content=XML)
+    assert success.status_code == 200 and success.json()["ok"] is True
+    failed = hub.post(url, headers=H, content="<html/>")
+    assert failed.status_code == 400 and failed.json()["ok"] is False
+
+
+def test_unit_group_survives_late_diff_and_reupload(hub, tmp_path):
+    hub.post("/api/services", headers=H, json=dict(PULL, version="v1"))
+    xml = ('<report><group name="core"><package name="probe"><sourcefile name="Main.java">'
+           '<line nr="5" ci="1"/></sourcefile></package><counter type="INSTRUCTION" covered="1" missed="0"/>'
+           '</group><group name="other"><package name="probe"><sourcefile name="Other.java">'
+           '<line nr="5" mi="1"/></sourcefile></package><counter type="INSTRUCTION" covered="0" missed="1"/>'
+           '</group><counter type="INSTRUCTION" covered="1" missed="1"/></report>')
+    url = "/api/unit-coverage?service=svc"
+    assert hub.post(url + "&group=core", headers=H, content=xml).status_code == 200
+    diff = DIFF + DIFF.replace("Main.java", "Other.java")
+    r = hub.post("/api/diff?service=svc&base=v0", headers=H, content=diff)
+    assert r.json()["unit"]["pct"] == 100.0
+    # 旧版只存了 XML，全量计数与入库值不符时保留原明细。
+    folder = tmp_path / "data" / "svc" / "unit" / "v1"
+    (folder / "report.json").unlink()
+    before = (folder / "incremental.json").read_bytes()
+    r = hub.post("/api/recompute?service=svc", headers=H)
+    assert r.json()["unit"] is None and "group" in r.json()["log"]
+    assert (folder / "incremental.json").read_bytes() == before
+    for query, expected in [("&group=other", 0.0), ("", 50.0)]:
+        result = hub.post(url + query, headers=H, content=xml).json()
+        assert result["incremental"]["pct"] == expected
+        assert hub.post(url + "&group=unknown", headers=H, content=xml).status_code == 400
+        r = hub.post("/api/recompute?service=svc", headers=H)
+        assert r.json()["unit"] == result["incremental"]
+    (folder / "report.json").unlink()
+    assert hub.post("/api/recompute?service=svc", headers=H).json()["unit"]["pct"] == 50
+
+
+def test_unit_reupload_rolls_back_on_database_error(hub, tmp_path, monkeypatch):
+    from covhub.db import repo
+
+    hub.post("/api/services", headers=H, json=dict(PULL, version="v1"))
+    url = "/api/unit-coverage?service=svc"
+    assert hub.post(url, headers=H, content=XML).status_code == 200
+
+    def fail(*args):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(repo, "upsert_unit_report", fail)
+    assert hub.post(url, headers=H, content="<report/>").status_code == 400
+    folder = tmp_path / "data" / "svc" / "unit"
+    assert (folder / "v1" / "jacoco.xml").read_text(encoding="utf-8") == XML
+    assert os.listdir(folder) == ["v1"]
+
+
+def test_old_snapshot_without_archive_never_rewrites_current(hub, tmp_path):
+    from covhub.db import repo
+
+    hub.post("/api/services", headers=H, json=dict(PULL, version="v2"))
+    current = tmp_path / "data" / "svc" / "current"
+    (current / "jacoco.xml").write_text(XML, encoding="utf-8")
+    for version in ("v1", "v2"):
+        repo.add_snapshot("svc", dict(at="2026-09-01T12:00:00", kind="dump", version=version,
+                                      instruction=66.7, branch=0, covered=2, total=3,
+                                      classesHit=1, classesTotal=1))
+    url = "/api/diff?service=svc&base=v0&version="
+    assert hub.post(url + "v2", headers=H, content=DIFF).json()["runtime"]["pct"] == 100
+    before = (current / "incremental.json").read_bytes()
+    assert hub.post(url + "v1", headers=H, content=DIFF).json()["runtime"] is None
+    old, _ = repo.latest_snapshot_of_version("svc", "v1")
+    assert "incTotal" not in old
+    assert (current / "incremental.json").read_bytes() == before
+
+    # 同一份历史快照有了可信的归档后，重算只能改归档。
+    archived = current.parent / "versions" / "v1"
+    archived.mkdir(parents=True)
+    (archived / "jacoco.xml").write_text(XML.replace('ci="2"', 'ci="0"'), encoding="utf-8")
+    repo.finish_archive("svc", old["id"], "v1", "versions/v1", "predeploy", old["at"])
+    assert hub.post(url + "v1", headers=H, content=DIFF).json()["runtime"]["pct"] == 0
+    assert (current / "incremental.json").read_bytes() == before
+
+
 def test_incremental_json_keeps_source_snippets(hub, tmp_path):
     """算增量时把新增行附近的源码存进 incremental.json —— 历史版本看源码全靠它。"""
     src = tmp_path / "src" / "probe"
@@ -350,6 +456,50 @@ def _src_tar(files):
 
 
 MAIN_SRC = "package probe;\n\nclass Main {\n\n    static void tick() { }\n}\n"
+
+
+def test_invalid_class_reupload_preserves_artifacts_and_target(hub, tmp_path, monkeypatch):
+    from covhub.db import repo
+
+    hub.post("/api/services", headers=H, json=dict(PULL, version="v1"))
+    url = "/api/upload-classes?service=svc&version=v2"
+    blob = _src_tar({"classes/Main.class": "original"})
+    assert hub.post(url, headers=H, content=blob).status_code == 200
+    dest = tmp_path / "data" / "svc" / "artifacts" / "v2"
+    for invalid in (b"truncated", _src_tar({"README": "no classes"})):
+        r = hub.post(url + "&retarget=1", headers=H, content=invalid)
+        assert r.status_code == 400 and r.json()["ok"] is False
+        assert (dest / "Main.class").read_bytes() == b"original"
+        assert repo.get_service("svc")["version"] == "v1"
+    new = _src_tar({"classes/Other.class": "new"})
+    replace = os.replace
+
+    def fail_publish(src, target):
+        if os.path.basename(src) == "classes" and target == str(dest):
+            raise OSError("rename failed")
+        return replace(src, target)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "replace", fail_publish)
+        assert hub.post(url, headers=H, content=new).status_code == 400
+    assert (dest / "Main.class").read_bytes() == b"original"
+    assert os.listdir(dest.parent) == ["v2"]
+    assert hub.post(url + "&retarget=1", headers=H, content=new).status_code == 200
+    assert (dest / "Other.class").read_bytes() == b"new" and not (dest / "Main.class").exists()
+    assert repo.get_service("svc")["version"] == "v2"
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="需要 git")
+def test_auto_diff_for_pure_rename(hub):
+    hub.post("/api/services", headers=H, json=dict(PULL, version="v1"))
+    url = "/api/upload-sources?service=svc&version="
+    for v, name in (("v1", "Old"), ("v2", "New")):
+        blob = _src_tar({"src/main/java/probe/%s.java" % name: MAIN_SRC})
+        response = hub.post(url + v, headers=H, content=blob)
+        assert response.status_code == 200
+    body = response.json()
+    assert body["diffReason"] is None and body["diff"]["addedLines"] == 0
+    assert body["diff"]["base"] == "v1"
 
 
 def test_upload_sources_feeds_full_source_view_for_old_versions(hub, tmp_path):
@@ -830,3 +980,141 @@ def test_trend_by_day_and_range(hub):
         assert t["points"][0]["instruction"] == 0.0 and t["points"][-1]["instruction"] == 29.0
     finally:
         views.TREND_MAX_POINTS = monkey
+
+
+def test_sync_sources_notifies_by_commit(hub, tmp_path):
+    import subprocess
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+
+    def git(*args):
+        return (
+            subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(remote),
+                    "-c",
+                    "user.name=Demo",
+                    "-c",
+                    "user.email=demo@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    *args,
+                ]
+            )
+            .decode()
+            .strip()
+        )
+
+    git("init", "-q")
+    path = remote / "module/src/main/java/p/Demo.java"
+    path.parent.mkdir(parents=True)
+
+    def save(n):
+        path.write_text("package p;\nclass Demo {\n  int n = %s;\n}\n" % n)
+        git("add", "-A")
+        git("commit", "-qm", str(n))
+        return git("rev-parse", "HEAD")
+
+    (remote / "secret.yml").write_text("private")
+    (remote / "Other.java").write_text("class Other {}")
+    (remote / "module/src/test").mkdir()
+    (remote / "module/src/test/T.java").write_text("class T {}")
+    (remote / "module/link.java").symlink_to(remote / "secret.yml")
+    v1 = save(1)
+    save(2)
+    assert hub.post("/api/services", headers=H, json=PULL).is_success
+    cfg = tmp_path / "covhub.json"
+    raw = json.loads(cfg.read_text())
+    raw["gitSources"] = {"repositories": {"svc": {"url": str(remote), "subdir": "module"}}}
+    cfg.write_text(json.dumps(raw))
+
+    def notify(version, sha, **kwargs):
+        return hub.post(
+            "/api/sync-sources", headers=H, params=dict(service="svc", version=version, commit=sha, **kwargs)
+        )
+
+    assert (
+        hub.post("/api/sync-sources", params=dict(service="svc", version="v1", commit=v1)).status_code == 401
+    )
+    assert notify("v1", "main").status_code == 400
+    assert notify("unbound", v1, diff="other").status_code == 400
+    assert notify("../unsafe", v1).status_code == 400
+    assert notify("invalid", v1, base="invalid").status_code == 400
+    raw["insights"] = {"enabled": True}
+    cfg.write_text(json.dumps(raw))
+    workspace = "/api/insights/svc/workspace"
+    meta = hub.get(workspace, headers=H).json()
+    assert meta["gitSource"] == {"state":"bound", "subdir":"module"}
+    assert str(remote) not in str(meta)
+    # 即使从未同步过的版本，绑定的服务也不允许通过旧接口上传。
+    legacy = hub.post("/api/upload-sources?service=svc&version=other",headers=H,content=b"old")
+    assert legacy.status_code == 409 and "sync-sources" in legacy.text
+    first = notify("v1", v1)
+    assert first.is_success, first.text
+    assert hub.get(workspace, headers=H).json()["versions"][0]["commit"] == v1
+    assert first.json()["action"] == "clone" and first.json()["sources"]["files"] == 1
+    root = tmp_path / "data/svc/sources"
+    rel = path.relative_to(remote)
+    assert "n = 1" in (root / "v1" / rel).read_text()
+    assert not (root / "v1/module/link.java").exists()
+    assert notify("v1", v1).json()["reused"]
+    v3 = save(3)
+    second = notify("v3", v3, base="v1")
+    assert second.is_success, second.text
+    assert second.json()["action"] == "fetch"
+    assert second.json()["diff"]["base"] == "v1"
+    assert "n = 3" in (root / "v3" / rel).read_text()
+    assert notify("v1", v3).status_code == 400
+    assert "n = 1" in (root / "v1" / rel).read_text()
+    assert notify("v4", "f" * 40).status_code == 400 and not (root / "v4").exists()
+    remote.rename(tmp_path / "offline")
+    assert notify("v1", v1).json()["action"] == "cached"
+    assert notify("v4", v1).status_code == 400
+    assert not (root / "v4").exists()
+    assert "n = 3" in (root / "v3" / rel).read_text()
+    (tmp_path / "offline").rename(remote)
+    assert hub.post("/api/services", headers=H, json=dict(PULL, name="billing", port=61222)).is_success
+    raw["gitSources"]["repositories"]["billing"] = {"url": str(remote)}
+    cfg.write_text(json.dumps(raw))
+    multi = hub.post(
+        "/api/sync-sources",
+        headers=H,
+        params=dict(services="svc,billing", version="v5", commit=v3, diff="skip"),
+    )
+    assert multi.is_success, multi.text
+    assert [row["sources"]["files"] for row in multi.json()["results"]] == [1, 2]
+    assert (tmp_path / "data/billing/sources/v5/Other.java").is_file()
+    assert not (root / "v5/Other.java").exists()
+    bad = hub.post(
+        "/api/sync-sources",
+        headers=H,
+        params=dict(service="svc", version="v6", commit=v1, url="https://invalid.example"),
+    )
+    assert bad.is_success and "n = 1" in (root / "v6" / rel).read_text()
+    raw["gitSources"]["cacheDir"] = str(tmp_path / "data" / "private-git")
+    cfg.write_text(json.dumps(raw))
+    assert notify("v7", v1).status_code == 400
+    assert hub.post("/api/services", headers=H, json=dict(PULL, name="missing", port=62001)).is_success
+    assert (
+        hub.post(
+            "/api/sync-sources", headers=H, params=dict(service="missing", version="v1", commit=v1)
+        ).status_code
+        == 400
+    )
+    assert (
+        hub.post(
+            "/api/upload-sources?service=svc&version=v1&diff=skip", headers=H, content=b"manual"
+        ).status_code
+        == 409
+    )
+    raw["gitSources"]["cacheDir"] = ".covhub-git"
+    raw["serve"]["token"] = ""
+    cfg.write_text(json.dumps(raw))
+    assert notify("no-token", v1).status_code == 403
+    assert len(list((tmp_path / ".covhub-git").iterdir())) == 1
+    assert hub.get("/svc/sources/v1/" + rel.as_posix(), headers=H).status_code == 404

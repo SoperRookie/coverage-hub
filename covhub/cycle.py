@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import os
 import shutil
+import tempfile
 
 from . import build
 from .agent import service_channel
@@ -75,10 +76,11 @@ def _archive_path(root, version):
     归档里的 exec 是不可再生的执行轨迹，宁可多一个目录，也不能覆盖掉。
     """
     base = os.path.join(root, "versions", safe_segment(version))
-    if not os.path.exists(os.path.join(base, "manifest.json")):
+    # 旧版本中断后可能只留下 exec，没有 manifest，也不能复用这个目录。
+    if not os.path.lexists(base):
         return base
     n = 2
-    while os.path.exists(os.path.join("%s-%d" % (base, n), "manifest.json")):
+    while os.path.lexists("%s-%d" % (base, n)):
         n += 1
     log("  ! versions/%s 已有归档，本次存为 %s-%d" % (version, version, n))
     return "%s-%d" % (base, n)
@@ -111,33 +113,28 @@ def check_data_health(cfg, svc):
     return result
 
 
-def archive_cycle(cfg, svc, version, entry, out_dir, execs, reason, health=None):
-    """把一个采集周期封存到 versions/<版本>/。
-
-    predeploy（先 dump --reset 再封存）和断代检测（进程已经没了，用手上现有的
-    exec 封存）走的是同一段归档动作，抽在这里。
-    """
-    root = svc_dir(cfg, svc)
-    archive = _archive_path(root, version)
-    shutil.rmtree(archive, ignore_errors=True)
+def _prepare_archive(cfg, svc, archive, version, entry, out_dir, execs, reason, health):
+    """在暂存目录生成完整归档，失败时保留周期内全部原始 exec。"""
     shutil.copytree(out_dir, archive)
 
     exec_archive = os.path.join(archive, "exec")
     os.makedirs(exec_archive, exist_ok=True)
-    moved = []
+    copies = []
     for path in execs:
         dest = os.path.join(exec_archive, os.path.basename(path))
-        shutil.move(path, dest)
-        moved.append(dest)
+        shutil.copy2(path, dest)
+        copies.append(dest)
 
     # 一个版本压成一个 exec：重出报告更快，转存归档也只用带一个文件。
     # 原始快照仍然保留 —— 它们各自带着会话信息，是日后取证的依据。
     merged = None
-    if moved:
+    if copies:
         try:
             merged = os.path.join(archive, "merged.exec")
-            merge_execs(cfg, moved, merged)
+            merge_execs(cfg, copies, merged)
         except RuntimeError as exc:
+            if os.path.exists(merged):
+                os.unlink(merged)  # 分批合并可能只写完了前几批
             log("  ! merge 失败，跳过（原始快照不受影响）：%s" % exc)
             merged = None
 
@@ -148,7 +145,7 @@ def archive_cycle(cfg, svc, version, entry, out_dir, execs, reason, health=None)
         # 出这份报告实际用的源码根（上传的按版本存，或配置里的 sourcefiles）
         "sourcefiles": source_roots(cfg, svc, svc.get("version") or version),
         "fingerprint": _safe_fingerprint(cfg, svc),
-        "execCount": len(moved),
+        "execCount": len(copies),
         "matchRate": (health or {}).get("matchRate"),
         "healthVerdict": (health or {}).get("verdict"),
         "merged": os.path.basename(merged) if merged else None,
@@ -156,16 +153,31 @@ def archive_cycle(cfg, svc, version, entry, out_dir, execs, reason, health=None)
     }
     with open(os.path.join(archive, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
+    return manifest
 
-    # 磁盘先、DB 后：归档目录和 manifest 都落好了才记一行 archives。体检结论跟着
-    # 这一版的结算记录走，日后查「这版数字能不能信」不用翻 manifest；会话基线
-    # 同时清掉 —— 新周期从零开始，等下一次采集重新认。
-    repo.finish_archive(
-        svc["name"], snapshot_id=entry["id"], version=version,
-        archive_dir=os.path.relpath(archive, root).replace("\\", "/"),
-        sealed_by=reason, sealed_at=entry["at"], fingerprint=manifest["fingerprint"],
-        exec_count=len(moved), match_rate=manifest["matchRate"],
-        health_verdict=manifest["healthVerdict"], merged=manifest["merged"])
+
+def archive_cycle(cfg, svc, version, entry, out_dir, execs, reason, health=None):
+    """结算与重启封存共用。先发布完整目录，再登记数据库，最后清理本周期的原件。"""
+    root = svc_dir(cfg, svc)
+    execs = list(execs)
+    with tempfile.TemporaryDirectory(prefix=".archive-", dir=root) as tmp:
+        staged = os.path.join(tmp, "report")
+        manifest = _prepare_archive(cfg, svc, staged, version, entry, out_dir, execs, reason, health)
+        archive = _archive_path(root, version)
+        os.rename(staged, archive)
+        try:
+            repo.finish_archive(
+                svc["name"], snapshot_id=entry["id"], version=version,
+                archive_dir=os.path.relpath(archive, root).replace("\\", "/"),
+                sealed_by=reason, sealed_at=entry["at"], fingerprint=manifest["fingerprint"],
+                exec_count=manifest["execCount"], match_rate=manifest["matchRate"],
+                health_verdict=manifest["healthVerdict"], merged=manifest["merged"])
+        except Exception:
+            # 入库失败只撤回本次发布的副本，原始报告和 exec 都还在。
+            os.rename(archive, staged)
+            raise
+    for path in execs:
+        os.unlink(path)
     log("  已归档 → %s" % archive)
     return archive
 
@@ -282,7 +294,13 @@ def snapshot(cfg, svc, reset, kind, version=None):
             if sealed:
                 log("  上一周期已封存，本次数据归入新周期")
 
-        shutil.move(staging, os.path.join(root, "exec", "%s.exec" % ts))
+        # 同秒重试结算时，前一次 reset 取到的快照可能仍在桶里。
+        dest = os.path.join(root, "exec", "%s.exec" % ts)
+        n = 1
+        while os.path.exists(dest):
+            n += 1
+            dest = os.path.join(root, "exec", "%s-%d.exec" % (ts, n))
+        shutil.move(staging, dest)
 
     # 累加视图始终基于该版本周期内的全部 exec
     execs = sorted(

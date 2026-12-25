@@ -60,6 +60,16 @@ def test_normalize_path():
     assert inc.normalize_path("lib/Foo.java") == (None, None, None)
 
 
+def test_rename_only_diff_is_valid_but_incomplete_header_is_not():
+    rename = ("diff --git a/Old.java b/New.java\nsimilarity index 100%\n"
+              "rename from Old.java\nrename to New.java\n")
+    assert inc.parse_unified_diff(rename + rename.replace(".java", ".kt")) == {}
+    with pytest.raises(ValueError):
+        inc.parse_unified_diff(rename.split("rename to")[0])
+    with pytest.raises(ValueError):
+        inc.parse_unified_diff(rename + "diff --git a/x.java b/x.java\n--- a/x.java\n+++ b/x.java\n")
+
+
 def test_compute_denominator_and_matching():
     jacoco = {
         ("", "com/x/Foo.java"): {11: (0, 3), 12: (2, 0), 13: (1, 1)},      # 13 部分覆盖也算覆盖
@@ -88,9 +98,9 @@ def test_compute_empty_diff_gives_none_pct():
     assert r["total"] == 0 and r["pct"] is None
 
 
-@pytest.mark.skipif(not os.path.isfile(SAMPLE_XML), reason="没有样本 jacoco.xml")
-def test_parse_flat_jacoco_xml():
-    parsed = inc.parse_jacoco(SAMPLE_XML)
+def test_parse_flat_jacoco_xml(request):
+    xml = SAMPLE_XML if os.path.isfile(SAMPLE_XML) else request.getfixturevalue("jacoco_sample") / "jacoco.xml"
+    parsed = inc.parse_jacoco(xml)
     assert parsed["counters"]["INSTRUCTION"]["missed"] + parsed["counters"]["INSTRUCTION"]["covered"] > 0
     key = next(iter(parsed["files"]))
     assert key[0] == "" and key[1].endswith(".java")
