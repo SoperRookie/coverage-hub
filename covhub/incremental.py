@@ -18,6 +18,10 @@ SOURCE_EXT = (".java", ".kt", ".groovy", ".scala")
 # Maven / Gradle 的标准布局：<module>/src/<sourceSet>/<lang>/<pkg>/File.ext
 SRC_ROOT_RE = re.compile(r"^(?:(?P<module>.+?)/)?src/(?P<set>[^/]+)/(?:java|kotlin|scala|groovy)/(?P<rel>.+)$")
 HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")   # 不锚 $：后面还有函数上下文
+# git diff -M 的纯重命名没有 @@。逐段要求完整的文件头，避免把截断的 diff 当作零新增。
+RENAME_ONLY_RE = re.compile(
+    r"(?:diff --git [^\n]+\n(?:old mode \d+\nnew mode \d+\n)?"
+    r"similarity index 100%\nrename from [^\n]+\nrename to [^\n]+\n)+")
 
 
 # ---- git diff ----
@@ -68,8 +72,10 @@ def parse_unified_diff(text):
             pass
         elif line.startswith(" ") or line == "":
             new_line += 1
-    if text.strip() and not seen_hunk:
-        raise ValueError("正文里没有任何 @@ hunk，不像是 git diff 的输出")
+    if not seen_hunk and text.strip():
+        normalized = text.replace("\r\n", "\n").rstrip("\n") + "\n"
+        if not RENAME_ONLY_RE.fullmatch(normalized):
+            raise ValueError("正文里没有任何 @@ hunk，不像是 git diff 的输出")
     return {path: sorted(set(lines)) for path, lines in files.items() if lines}
 
 

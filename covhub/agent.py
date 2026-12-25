@@ -31,7 +31,7 @@ def agent_opts(cfg, svc):
         collect = cfg.get("collect") or {}
         addr = collect.get("advertiseAddress")
         if not addr:
-            raise CovhubError("服务 %s 用的是 push 通道，需要配置 collect.advertiseAddress"
+            raise CovhubError("服务 %s 用的是 push 通道，请在系统设置 → 平台选项填写采集地址"
                 "（被测端连回 hub 用的地址）" % svc["name"])
         endpoint = ["address=%s" % addr, "port=%d" % collect.get("port", 6400)]
         if cfg.get("covhubAgent"):

@@ -11,7 +11,9 @@ import tempfile
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 
-from .. import ops
+from .. import ops, git_sources
+from ..config import token as hub_token
+from ..errors import CovhubError
 from ..config import find_service
 from ..locks import LOCK
 from ..logbuf import capture_logs
@@ -68,30 +70,11 @@ async def unit_coverage(request: Request,
     names = _targets(cfg, service, services)
     path = await _spool(request, ".xml")
     try:
-        results = await run_in_threadpool(_store_units, cfg, names, version, path, group)
+        results = await run_in_threadpool(
+            _each, cfg, names, lambda n: ops.unit_coverage(cfg, n, version, path, group=group))
     finally:
         os.unlink(path)
-    if len(names) == 1:
-        body = {"ok": True, "service": names[0], **results[0]}
-    else:
-        body = {"ok": True, "services": names, "results": results}
-    code = 200 if all(r.get("ok", True) for r in results) else 400
-    return PrettyJSONResponse(body, status_code=code)
-
-
-def _store_units(cfg, names, version, path, group):
-    out = []
-    for n in names:
-        with LOCK, capture_logs() as lines:
-            try:
-                r = ops.unit_coverage(cfg, n, version, path, group=group)
-                r["service"] = n
-                r["log"] = "".join(lines)
-            except Exception as exc:          # CovhubError 与解析错误都归 400
-                lines.append("[covhub] %s\n" % exc)
-                r = {"ok": False, "service": n, "error": str(exc), "log": "".join(lines)}
-        out.append(r)
-    return out
+    return _multi(names, results)
 
 
 @router.post("/api/diff", summary="该版本的 diff：由 hub 比对两版源码生成（from=sources），或收流水线上传的 git diff",
@@ -176,6 +159,75 @@ def _diffs_from_sources(cfg, names, version, base):
     return _each(cfg, names, lambda n: ops.diff_from_sources(cfg, n, version, base))
 
 
+@router.post(
+    "/api/sync-sources",
+    summary="接收构建通知，按完整 Git 提交同步版本源码",
+    responses={
+        **ERR,
+        403: {"description": "Hub 尚未设置令牌"},
+        500: {"description": "镜像或源码快照读写失败"},
+    },
+)
+def sync_sources(
+    version: str = Query(..., description="构建版本，与发版和覆盖报告一致"),
+    commit: str = Query(..., description="实际构建的完整 Git SHA"),
+    service: str | None = None,
+    services: str | None = None,
+    diff: str = "auto",
+    base: str | None = None,
+    cfg: dict = Depends(get_cfg),
+):
+    """Hub 只使用 系统设置中预先绑定的仓库地址，首次克隆，之后增量 fetch。
+    仅在各服务的源码快照发布完成后返回成功。多服务共享仓库和子目录时只拉一次。"""
+    if not hub_token(cfg):
+        return error(403, "请先设置 serve.token 或 COVHUB_TOKEN")
+    if service and services:
+        return error(400, "service 和 services 只能选一个")
+    names = list(dict.fromkeys(_targets(cfg, service, services)))
+    if not names:
+        return error(400, "请指定至少一个服务")
+    grouped = {}
+    results = {}
+    commit = commit.lower()
+    try:
+        git_sources.validate(version, commit, diff, base)
+        entries = {name: git_sources.binding(cfg, name) for name in names}
+        if len({row[0] for row in entries.values()}) != 1:
+            raise CovhubError("同一次构建通知只能对应一个仓库")
+        with LOCK:
+            for name, (url, folder, cache) in entries.items():
+                revision = dict(commit=commit, repository=cache.name, subdir=folder)
+                previous = git_sources.existing(cfg, name, version, revision)
+                if previous:
+                    results[name] = dict(service=name, ok=True, **previous)
+                else:
+                    grouped.setdefault(folder, []).append(name)
+        if grouped:
+            auth = next((git_sources.repository_auth(cfg, name) for name in names
+                         if cfg["gitSources"]["repositories"][name].get("sealed")), None)
+            with git_sources.refresh_repo(cache, url, commit, auth) as action:
+                for folder, batch in grouped.items():
+                    try:
+                        with git_sources.snapshot(cache, commit, folder) as stage:
+                            revision = dict(commit=commit, repository=cache.name, subdir=folder)
+                            rows = _each(
+                                cfg,
+                                batch,
+                                lambda n: git_sources.publish(
+                                    cfg, n, version, stage, revision, action, diff, base
+                                ),
+                            )
+                            results.update(zip(batch, rows))
+                    except CovhubError as exc:
+                        for name in batch:
+                            results[name] = dict(service=name, ok=False, error=str(exc))
+    except CovhubError as exc:
+        return error(400, str(exc))
+    except (OSError, ValueError):
+        return error(500, "Git 缓存或源码快照读写失败，请检查目录权限、磁盘和元数据")
+    return _multi(names, [results[n] for n in names])
+
+
 @router.post("/api/upload-sources", summary="上传该版本的源码（报告下钻到行、新增代码看源码）",
              response_model=schemas.SourcesUploadResult, responses=ERR,
              openapi_extra={"requestBody": {
@@ -208,6 +260,8 @@ async def upload_sources(request: Request,
     源码根按每个文件的 `package` 声明识别，与目录布局无关。同版本重传整份替换。
     这个目录**不经静态路径外发**，只通过报告与源码视图接口出去。"""
     names = _targets(cfg, service, services)
+    if any(git_sources.configured(cfg, name) for name in names):
+        return error(409, "已绑定 Git 仓库的服务由 Jenkins 通知 Hub 同步，请使用 /api/sync-sources")
     if diff not in ("auto", "skip"):
         return error(400, "diff 只能是 auto 或 skip")
     path = await _spool(request, ".upload")

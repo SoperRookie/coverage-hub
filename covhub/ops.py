@@ -213,7 +213,7 @@ def unit_coverage(cfg, name, version, xml_path, group=None):
     return {"report": row, "incremental": build._brief(result) if result else None}
 
 
-def upload_sources(cfg, name, version, src, diff="auto", base=None):
+def upload_sources(cfg, name, version, src, diff="auto", base=None, *, git_info=None):
     """收一份某版本的源码（压缩包或目录），按版本存下，然后（默认）由 hub 比对基线版本的
     源码生成这一版的 diff —— 流水线不必再在构建节点上 git diff。
 
@@ -228,7 +228,7 @@ def upload_sources(cfg, name, version, src, diff="auto", base=None):
         raise CovhubError("没给 version，服务 %s 也没配 version" % name)
     if diff not in ("auto", "skip"):
         raise CovhubError("diff 只能是 auto 或 skip")
-    stored = store_sources(cfg, svc, version, src)
+    stored = store_sources(cfg, svc, version, src, git_info=git_info)
     current = svc.get("version")
     if current != version:
         log("  服务当前 version=%s：出报告按 version 找源码，retarget 到 %s 后才会用上这一份"

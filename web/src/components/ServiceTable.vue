@@ -7,7 +7,7 @@ import { SERIES, ago, where } from "../ui/colors";
 
 // 一个项目（或未分组池）下的服务表。列分两组：运行时（总 / 新增）、单测（总 / 新增），
 // 数字用文字色、色条用系列色。行上的动作由父页面决定。
-const props = defineProps<{ rows: ServiceRow[]; mode: "project" | "unassigned" }>();
+const props = defineProps<{ projectName?:string; rows: ServiceRow[]; mode: "project" | "unassigned" }>();
 const emit = defineEmits<{ (e: "remove", row: ServiceRow): void }>();
 const asRow = (r: unknown) => r as ServiceRow;
 
@@ -32,6 +32,9 @@ const pageRows = computed(() => filtered.value.slice((page.value - 1) * PAGE, pa
     <el-table-column label="服务" min-width="150">
       <template #default="{ row }">
         <router-link :to="`/services/${encodeURIComponent(row.name)}`" style="font-weight: 600">{{ row.name }}</router-link>
+        <div v-if="projectName">
+          <router-link class="muted" :to="{name:'insights',params:{project:projectName,tab:'graph'},query:{focus:row.name}}">查看调用链 ↗</router-link>
+        </div>
         <div class="muted mono" style="font-size: 11px">{{ where(asRow(row)) }}</div>
       </template>
     </el-table-column>

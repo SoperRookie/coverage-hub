@@ -41,7 +41,9 @@ def watch_loop(cfg_path, interval, stop=None):
     stop = stop or threading.Event()
     while not stop.is_set():
         try:
-            watch_once(load_runtime(cfg_path))
+            cfg = load_runtime(cfg_path)
+            interval = (cfg.get("watch") or {}).get("intervalSeconds", interval)
+            watch_once(cfg)
         except (Exception, SystemExit) as exc:
             log("轮询失败 —— %s" % exc)
         if stop.wait(interval):

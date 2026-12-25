@@ -6,7 +6,7 @@
 |---|---|
 | `vars/covhub.groovy` | Shared Library，把 covhub 命令封装成 pipeline 步骤 |
 | `vars/deployTarget.groovy` | Shared Library，五种部署方式的实现 |
-| `Jenkinsfile.build` | 构建期：跑测试 → 聚合报告 → **推单测报告与源码给 hub**（diff 由 hub 比对两版源码生成）→ 归档 class 产物（聚合模块**要改研发的 pom**，不能改就删掉 Coverage Report 阶段和 `pushUnitCoverage` 那一行，`uploadSources` 那一步不依赖聚合模块） |
+| `Jenkinsfile.build` | 构建期：跑测试 → 聚合报告 → **通知 Hub 取源码并推送单测 XML**（diff 由 hub 比对两版源码生成）→ 归档 class 产物（聚合模块**要改研发的 pom**，不能改就删掉 Coverage Report 阶段和 `pushUnitCoverage` 那一行，`syncSources` 那一步不依赖聚合模块） |
 | `Jenkinsfile.deploy` | 发版：结算旧版本 → 部署 → 指向新产物 → 确认采集恢复 |
 
 ## 一、安装 Shared Library
@@ -34,7 +34,7 @@
 | 凭据（可选） | hub 配了 `serve.token` 时，建一个 Secret text 凭据存令牌，把 ID 填进 `COVHUB_TOKEN_ID` |
 | Jenkins 插件 | Pipeline Utility Steps（`covhub.diagnose` / `covhub.lastVersion` 用它的 `readJSON`）、Copy Artifacts；`Jenkinsfile.build` 里的 `jacoco` 步骤需要 JaCoCo 插件（可选，去掉不影响） |
 | Config File Provider | 提供 Maven `settings.xml`，`fileId` 按你们实际的改 |
-| 构建节点的 git | 只用来打源码包（`git ls-files`），不需要历史：浅克隆、`cleanWs` 过的工作区都行。diff 由 hub 比对两版上传的源码生成，**hub 机器**要有 git |
+| Git | Jenkins 在 checkout 后读取完整 HEAD。Hub 需安装 Git，配置只读仓库和服务绑定，见[接入示例](../../README.md#git-sources)。 |
 
 发版节点**不需要**能连到被测服务的 agent 端口 —— 连 agent 的是 hub。它只要能连上 hub 的 8900。
 也**不需要**本地的 class 产物库：新产物传给 hub，旧产物要用时
@@ -45,7 +45,7 @@
 > 此时才需要节点上有 Python 3、java 和 hub 的配置文件。没设 `COVHUB_URL` 也没传
 > `hub:` 时自动走这条路。只有 `agentOpts` / `predeploy` / `dump` / `status` / `online` / `diagnose` /
 > `requireMatch` / `retarget` 支持本地模式；上传、下载、构建期那几步（`uploadClasses` / `pushUnitCoverage` /
-> `pushDiff` / `uploadSources` / `lastVersion` / `fetchAgent` / `fetchCovhubAgent` / `fetchClasses` / `fetchReport`）必须有 `hub:` 或 `COVHUB_URL`。
+> `pushDiff` / `syncSources` / `uploadSources` / `lastVersion` / `fetchAgent` / `fetchCovhubAgent` / `fetchClasses` / `fetchReport`）必须有 `hub:` 或 `COVHUB_URL`。
 
 ## 三、构建期流水线要点
 
@@ -55,14 +55,16 @@
 
 `API_VERSION=1.44` 这一条针对用 Testcontainers 的项目：Docker Engine 29+ 的最低 API 版本是 1.40，而 Testcontainers 1.21.x 内置的 docker-java 默认用 1.32，会被服务端以 HTTP 400 拒绝，症状是 `Could not find a valid Docker environment`。注意属性名是 `api.version`，不是 docker CLI 的 `DOCKER_API_VERSION`（后者设了完全无效）。
 
-**`Push to covhub` 阶段：单测报告 + 源码。** 版本串（`REVISION`）必须和发版流水线 `predeploy` /
-`retarget` 用的一致，hub 才能把 diff 和运行时快照对上。diff 不在构建节点上算：源码传上去之后 hub
-拿基线版本的源码比对生成（`git diff --no-index -M`，识别重命名），所以浅克隆、`cleanWs`、找不到
-上一版 commit 都不影响。基线默认由 hub 定（服务当前 version → 最近结算的版本 → 最近上传过源码的
-版本），`DIFF_BASE` 可以写死成某个版本号。第一次接入没有基线，diff 为空属正常。仍想自己算 git diff
-的话 `covhub.pushDiff(file:, base:)` 还在，而且人工上传的优先，不会被自动生成的覆盖。这两步用
-`failOnError: false`（默认）—— hub 停机不该卡住所有构建，下次构建还会有；这和 `predeploy`
-必须卡住不同，exec 不会再有第二次。
+**构建通知** 在 Preparation 获取本次 checkout 的完整 SHA。`Push to covhub` 调用
+`covhub.syncSources`，等待 Hub 固定版本源码、计算增量，再提交同版本单测 XML。
+共享库与 Jenkinsfile.build 要一起更新。构建节点只发送版本、服务、SHA 和可选基线。
+按 [Git 配置](../../README.md#git-sources) 为 Hub 开通只读权限，并先确认能读取目标仓库。
+首次同步大仓库时请调高反向代理的读取超时。
+
+版本号 `REVISION` 必须与发版使用的版本一致。模板保留版本标签命名，普通分支追加提交短号，
+发版按本次构建显示名取产物。已有统一版本号的流水线可以沿用原值，每个版本须唯一对应一次提交。
+源码同步默认失败即停，显式传 `failOnError: false` 可改为仅警告。首次缺少基线仍会保存源码。
+`DIFF_BASE` 填 Hub 的版本号，留空沿用自动选择。`pushDiff(file:, base:)` 提交的人工 diff 仍优先。
 
 **归档 class 产物那一步现在是可选的。** 运行期出报告时 `--classfiles` 必须是当时运行的那份 class（JaCoCo 按 CRC64 class id 匹配，对不上报告全是"未覆盖"），但 v1.1.0 起这份 class 由 agent 的 `classDumpDir` 在运行期自己交出，不再需要构建流水线配合。
 
@@ -154,7 +156,8 @@ dump + 归档。流水线第 1 步就是干这个的，顺序不能调整。
 | `covhub.requireMatch(service:, min:)` | 指纹匹配率低于 `min`（默认 90）就让流水线失败 |
 | `covhub.fetchReport(service:, version:, dest:)` | 从 hub 取回某版本的 `jacoco.xml`（走报告目录 `/<服务>/versions/<版本>/jacoco.xml`，带令牌） |
 | `covhub.pushUnitCoverage(service:, version:, xml:, group:, failOnError:)` | 把单测 jacoco.xml 传给 hub（`services: 'a,b'` 一份落多个服务） |
-| `covhub.pushDiff(service:, version:, fromSources: true, base:, failOnError:)` | 让 hub 比对该版本与基线版本的源码生成 diff（`uploadSources` 默认已做，这里用于指定基线或重做）；传 `file:` + `base:`（commit）则是上传自己算的 git diff |
+| `covhub.pushDiff(service:, version:, fromSources: true, base:, failOnError:)` | 让 hub 比对该版本与基线版本的源码生成 diff（`syncSources` 默认已做，这里用于指定基线或重做）；传 `file:` + `base:`（commit）则是上传自己算的 git diff |
+| `covhub.syncSources(service:, version:, commit:, base:, diff:, failOnError:)` | POST 通知 Hub 从绑定仓库拉取。commit 默认读取当前 HEAD。可传 `services: 'a,b'` 同步同一仓库多个服务。默认失败即停 |
 | `covhub.uploadSources(service:, version:, archive:, base:, diff:, failOnError:)` | 按版本把源码传给 hub（不给 `archive` 就在工作区 git 仓库里现打），并由 hub 生成这一版的 diff；`diff: 'skip'` 只存源码 |
 | `covhub.lastVersion(service:)` | 问 hub 最近结算的版本与其 diff 的 head，自己算 git diff 时定基线用 |
 

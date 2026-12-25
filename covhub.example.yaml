@@ -8,6 +8,14 @@ covhubAgent: ./lib/covhub-agent.jar  # 同上，也是被测端路径。push 通
 jacocoCli: ./lib/jacococli.jar
 dataDir: ./data
 
+# 构建通知触发源码同步。键为已注册的服务名，Hub 使用本机只读凭据。
+# gitSources:
+#   cacheDir: ./.covhub-git     # 私有 Git 镜像，放在 dataDir 和静态站点之外
+#   repositories:
+#     order-service:
+#       url: git@git.example.com:shop/backend.git
+#       subdir: modules/order    # 可选，省略时扫描整个仓库
+
 database:
   # 环境变量 COVHUB_DATABASE_URL 优先于这里。留空则用本文件旁边的 SQLite
   # （covhub.db，只适合单机试用）。MySQL 8 写法：
@@ -29,3 +37,7 @@ collect:                     # push 通道的收集端，只有配了 port，ser
   bindAddress: 0.0.0.0
   advertiseAddress: 改成被测端能访问到的 hub 地址
   dumpTimeoutSeconds: 20     # 向单个实例取数的上限，卡住的实例等这么久就丢弃
+
+# 测试洞察。开启前设置 serve.token 或 COVHUB_TOKEN，模型与本地执行器见 docs/TestInsight-使用.md
+insights:
+  enabled: false

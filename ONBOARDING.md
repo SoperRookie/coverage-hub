@@ -367,7 +367,8 @@ sudo cp -r /opt/coverage-hub/web/dist/* /opt/covhub-web/      # 或者从别处 
 sudo cp /opt/coverage-hub/integration/nginx/covhub.conf /etc/nginx/conf.d/
 ```
 
-模板里**只有两处要改**：
+模板放在 nginx 的 `http` 配置块内。访问日志使用不含查询参数和 Referer 的 `covhub` 格式。
+如果日志目录不是 `/var/log/nginx/`，请调整 `access_log` 路径。再按部署环境修改域名与后端地址。
 
 ```nginx
 server_name covhub.internal;          # ① 改成你的域名 / IP

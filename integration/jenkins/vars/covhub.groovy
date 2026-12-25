@@ -345,6 +345,30 @@ String pushDiff(Map args) {
 }
 
 /**
+ * 通知 Hub 拉取当前构建的提交。仓库与只读凭据由 Hub 配置。
+ * service 或 services、version 必填。commit 默认取当前工作区的完整 HEAD。
+ */
+String syncSources(Map args) {
+    assert (args.service || args.services) : 'syncSources 需要 service'
+    assert args.version : 'syncSources 需要 version'
+    assert hubUrl(args) : 'syncSources 需要 hub 或 COVHUB_URL'
+    String commit = args.commit ?: sh(script: 'git rev-parse --verify HEAD', returnStdout: true).trim()
+    String qs = (args.services ? "services=${enc(args.services)}" : "service=${enc(args.service)}") +
+                "&version=${enc(args.version)}&commit=${enc(commit)}"
+    if (args.base) { qs += "&base=${enc(args.base)}" }
+    if (args.diff) { qs += "&diff=${enc(args.diff)}" }
+    try {
+        String out = http(args, 'POST', "/api/sync-sources?${qs}")
+        echo out
+        return out
+    } catch (err) {
+        if (args.failOnError != false) { throw err }
+        echo "[covhub] Hub 同步源码失败，请检查仓库权限和构建提交"
+        return null
+    }
+}
+
+/**
  * 按版本把源码传给 hub：JaCoCo 报告下钻到行、看板「新增代码」看整个文件都靠它，
  * hub 上不用 checkout 源码，历史版本也对得上。存好之后 hub 顺带比对基线版本的源码生成
  * 这一版的 diff（新增代码覆盖率的依据）—— 构建节点不需要 git 历史，浅克隆、清过的

@@ -24,6 +24,8 @@
 #   covhub-client.sh retarget <service> <version> [classfiles[,更多]]
 #   covhub-client.sh upload-classes <service> <version> <包路径> [--retarget]
 #   covhub-client.sh fetch-classes <service> <version> <目标目录>
+#   covhub-client.sh sync-sources <service> <version> [完整提交 SHA] [--base <基线版本>] [--no-diff]
+#                                                      通知 Hub 取源码，省略 SHA 时执行 git rev-parse HEAD
 #   covhub-client.sh upload-sources <service> <version> [包路径] [--base <基线版本>] [--no-diff]
 #                                                      不给包就在当前 git 仓库里打；hub 顺带比对基线版本的源码生成 diff
 #   covhub-client.sh wait-online <service> [超时秒数，默认 120]
@@ -200,6 +202,26 @@ upload-classes)
     request POST "/api/upload-classes?$QS" "$3"
     ;;
 
+sync-sources)
+    need "${2:-}" "用法：$0 sync-sources <service> <version> [完整提交 SHA] [--base <基线版本>] [--no-diff]"
+    QS="service=$(enc "$1")&version=$(enc "$2")"
+    shift 2
+    SHA=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --base) need "${2:-}" "--base 后面要跟基线版本"; QS="$QS&base=$(enc "$2")"; shift 2 ;;
+            --no-diff) QS="$QS&diff=skip"; shift ;;
+            -*) die "未知参数：$1" 2 ;;
+            *) [ -z "$SHA" ] || die "请只给一个构建提交" 2; SHA=$1; shift ;;
+        esac
+    done
+    if [ -z "$SHA" ]; then
+        SHA=$(git rev-parse --verify HEAD) || die "请在构建仓库执行，或传完整提交 SHA" 2
+    fi
+    case "$SHA" in *[!0-9a-fA-F]*) die "提交必须是完整 Git SHA" 2 ;; esac
+    case "${#SHA}" in 40|64) ;; *) die "请提供完整的 40 或 64 位 Git SHA" 2 ;; esac
+    request POST "/api/sync-sources?$QS&commit=$SHA"
+    ;;
 upload-sources)
     # 按版本把源码传给 hub —— hub 独立部署、本机没有源码时，JaCoCo 报告靠它下钻到行，
     # 看板的「新增代码」靠它看整个文件，历史版本也对得上。

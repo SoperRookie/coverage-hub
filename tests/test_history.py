@@ -2,8 +2,13 @@
 import json
 import os
 import shutil
+from pathlib import Path
 
+import pytest
+
+from covhub import cycle
 from covhub.db import importer, repo
+from covhub.layout import ensure_dirs
 from covhub.schemas import ServiceSpec
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,18 +88,106 @@ def test_push_mixed_flips_and_records_once(db):
     assert len(repo.breaks("probe")) == 1
 
 
+def test_archive_retry_preserves_originals_and_incomplete_archive(db, tmp_path, monkeypatch):
+    svc = _svc()
+    cfg = {"dataDir": str(tmp_path)}
+    ensure_dirs(cfg, svc)
+    root = tmp_path / "probe"
+    raw = root / "exec" / "sample.exec"
+    raw.write_bytes(b"original")
+    previous = root / "versions" / "v1" / "exec"
+    previous.mkdir(parents=True)
+    (previous / "older.exec").write_bytes(b"older")
+    entry = repo.add_snapshot("probe", _entry("2026-10-01T12:00:00", "predeploy", "v1"))
+
+    def archive():
+        return cycle.archive_cycle(cfg, svc, "v1", entry, str(root / "current"), [str(raw)], "predeploy")
+
+    def fail(*args, **kwargs):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(cycle, "_safe_fingerprint", lambda *_: None)
+    with monkeypatch.context() as m:
+        m.setattr(cycle, "merge_execs", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            archive()
+    assert raw.read_bytes() == b"original"
+    assert (previous / "older.exec").read_bytes() == b"older"
+    assert repo.versions("probe") == []
+    monkeypatch.setattr(cycle, "merge_execs", lambda cfg, files, dest: shutil.copyfile(files[0], dest))
+    with monkeypatch.context() as m:
+        m.setattr(repo, "finish_archive", fail)
+        with pytest.raises(OSError, match="interrupted"):
+            archive()
+    assert raw.read_bytes() == b"original"
+    final = Path(archive())
+    assert not raw.exists() and final.name == "v1-2"
+    assert (previous / "older.exec").read_bytes() == b"older"
+    assert (final / "exec" / raw.name).read_bytes() == b"original"
+    assert (final / "merged.exec").read_bytes() == b"original"
+    assert len(repo.versions("probe")) == 1
+
+
+def test_pull_retry_within_same_second_keeps_both_dumps(db, tmp_path, monkeypatch):
+    from datetime import datetime
+
+    class FrozenTime(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 1, 12, 0, 0)
+
+    svc = _svc()
+    cfg = {"dataDir": str(tmp_path)}
+    samples = iter((b"before reset", b"after reset"))
+
+    def dump(cfg, svc, path, reset):
+        Path(path).write_bytes(next(samples))
+
+    monkeypatch.setattr(cycle, "datetime", FrozenTime)
+    monkeypatch.setattr(cycle, "do_dump", dump)
+    monkeypatch.setattr(cycle, "make_report", lambda *args, **kwargs: SUMMARY)
+    cycle.snapshot(cfg, svc, reset=True, kind="predeploy", version="v1")
+    _, _, execs = cycle.snapshot(cfg, svc, reset=True, kind="predeploy", version="v1")
+    assert {Path(p).read_bytes() for p in execs} == {b"before reset", b"after reset"}
+
+
+def test_archive_with_real_jacoco_data(db, tmp_path, jacoco_sample):
+    from covhub.jacoco import make_report
+
+    svc = dict(_svc(), classfiles=[str(jacoco_sample / "probe")], version="v1")
+    cfg = {"dataDir": str(tmp_path), "jacocoCli": os.path.join(ROOT, "lib", "jacococli.jar")}
+    root = Path(ensure_dirs(cfg, svc))
+    paths = [shutil.copy2(p, root / "exec") for p in sorted(jacoco_sample.glob("*.exec"))]
+    current = str(root / "current")
+    summary = make_report(cfg, svc, paths, current, "probe")
+    entry = cycle.record(cfg, svc, summary, "predeploy")
+    archive = Path(cycle.archive_cycle(cfg, svc, "v1", entry, current, paths, "predeploy"))
+    manifest = json.loads((archive / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["execCount"] == 3 and manifest["merged"] == "merged.exec"
+    assert not list((root / "exec").iterdir())
+    for sample in jacoco_sample.glob("*.exec"):
+        assert (archive / "exec" / sample.name).read_bytes() == sample.read_bytes()
+    rebuilt = make_report(cfg, svc, [str(archive / "merged.exec")], str(tmp_path / "rebuilt"), "probe")
+    assert rebuilt == summary and summary["INSTRUCTION"]["covered"] > 0
+
+
 def test_import_state_from_sample_is_idempotent(db, tmp_path):
-    if not os.path.isfile(os.path.join(SAMPLE, "state.json")):
-        import pytest
-        pytest.skip("data/covprobe 样本不存在")
     data = tmp_path / "data"
-    shutil.copytree(SAMPLE, data / "covprobe")
+    if os.path.isfile(os.path.join(SAMPLE, "state.json")):
+        shutil.copytree(SAMPLE, data / "covprobe")
+        state = json.loads((data / "covprobe" / "state.json").read_text(encoding="utf-8"))
+    else:
+        archive = data / "covprobe" / "versions" / "0.1.0-rc1"
+        archive.mkdir(parents=True)
+        entry = _entry("2026-09-01T12:00:00", "predeploy", archive.name)
+        state = {"history": [entry], "latest": entry}
+        manifest = {"summary": entry, "version": archive.name, "sealedAt": entry["at"]}
+        (archive / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     # 再造一个带 breaks 的 state.json，覆盖旧样本里没有的分支
-    state = json.load(open(data / "covprobe" / "state.json", encoding="utf-8"))
     state["breaks"] = [{"at": "2026-09-02T18:53:00", "from": "X", "to": "Y", "sealedAs": "0.1.0-rc1"},
                        {"at": "2026-09-02T18:54:00", "reason": "mixed-versions", "instances": 2}]
     state["sessionStart"] = "Y"
-    json.dump(state, open(data / "covprobe" / "state.json", "w", encoding="utf-8"))
+    (data / "covprobe" / "state.json").write_text(json.dumps(state), encoding="utf-8")
     cfg = {"dataDir": str(data), "baseDir": str(tmp_path)}
     _svc("covprobe")
 
