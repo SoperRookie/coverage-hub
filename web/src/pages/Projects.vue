@@ -78,7 +78,7 @@ const cards = computed<Card[]>(() => {
   </div>
 
   <div v-if="loading" class="muted">加载中…</div>
-  <div v-else-if="!projects.length" class="card"><div class="empty"><b>还没有项目</b>点右上角「新建项目」，再把服务加进去（服务用 <code>covhub service add</code> 登记）。</div></div>
+  <div v-else-if="!projects.length" class="card"><div class="empty"><b>还没有项目</b>点右上角「新建项目」，再把服务加进去（可在 <router-link to="/settings">系统设置</router-link> 登记服务）。</div></div>
 
   <div class="cards">
     <router-link v-for="c in cards" :key="c.name" class="pcard" :to="`/projects/${encodeURIComponent(c.name)}`">

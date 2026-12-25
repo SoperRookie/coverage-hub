@@ -2,10 +2,11 @@
 
 import json
 import os
-import shutil
 import tarfile
+import tempfile
 
-from .layout import ensure_dirs, safe_segment, svc_dir
+from .errors import CovhubError
+from .layout import ensure_dirs, publish_directory, safe_segment, svc_dir
 from .logbuf import log
 from .sources import unpack
 
@@ -17,17 +18,17 @@ def store_classes(cfg, svc, version, blob):
     报告是 hub 出的，class 就必须在 hub 上 —— 且必须是线上跑的那一份。
     """
     ensure_dirs(cfg, svc)
-    dest = os.path.join(svc_dir(cfg, svc), "artifacts", safe_segment(version))
-    shutil.rmtree(dest, ignore_errors=True)
-    os.makedirs(dest, exist_ok=True)
-
-    unpack(blob, dest)
-
-    count = sum(len([f for f in files if f.endswith(".class")])
-                for _, _, files in os.walk(dest))
-    log("%s：已接收 %s 的 class 产物 %d 个 -> %s" % (svc["name"], version, count, dest))
-    if not count:
-        log("  ! 包里一个 .class 都没有，检查打包方式")
+    parent = os.path.join(svc_dir(cfg, svc), "artifacts")
+    dest = os.path.join(parent, safe_segment(version))
+    with tempfile.TemporaryDirectory(dir=parent, prefix=".upload-") as tmp:
+        staged = os.path.join(tmp, "classes")
+        os.mkdir(staged)
+        unpack(blob, staged)
+        count = sum(f.endswith(".class") for _, _, files in os.walk(staged) for f in files)
+        if not count:
+            raise CovhubError("包里一个 .class 都没有，检查打包方式")
+        with publish_directory(staged, dest):
+            log("%s：已接收 %s 的 class 产物 %d 个 -> %s" % (svc["name"], version, count, dest))
     return dest, count
 
 

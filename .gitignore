@@ -45,3 +45,7 @@ web/components.d.ts
 
 # 架构图只在本地维护，不进版本库
 docs/diagrams/
+
+# Hub 只读 Git 镜像，包含完整历史
+.covhub-git/
+.covhub-settings.key

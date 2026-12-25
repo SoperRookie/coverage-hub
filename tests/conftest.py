@@ -5,12 +5,38 @@
 跑过才算数。
 """
 import os
+from pathlib import Path
+import shutil
+import subprocess
 
 import pytest
 
 from covhub.db import engine, migrate
 
 EXTERNAL = os.environ.get("COVHUB_TEST_DATABASE_URL")
+
+
+@pytest.fixture(scope="session")
+def jacoco_sample(tmp_path_factory):
+    """干净检出时用随仓库提供的 JaCoCo 生成真实 exec 和 XML，测试间只读共享。"""
+    if not shutil.which("javac") or not shutil.which("java"):
+        pytest.skip("生成 JaCoCo 样本需要 JDK")
+    lib = Path(__file__).resolve().parents[1] / "lib"
+    root = tmp_path_factory.mktemp("jacoco")
+    (root / "Probe.java").write_text(
+        'package probe; public class Probe { public static void main(String[] args) {\n'
+        '    if ("1".equals(args[0])) System.out.println("one");\n'
+        '} }\n', encoding="ascii")
+    subprocess.run(["javac", "-g", "-d", ".", "Probe.java"], cwd=root, check=True)
+    execs = []
+    for i in range(3):
+        name = f"{i}.exec"
+        subprocess.run(["java", f"-javaagent:{lib / 'jacocoagent.jar'}=destfile={name},sessionid=probe{i}",
+                        "-cp", ".", "probe.Probe", str(i)], cwd=root, check=True)
+        execs.append(name)
+    subprocess.run(["java", "-jar", lib / "jacococli.jar", "report", *execs,
+                    "--classfiles", "probe", "--xml", "jacoco.xml"], cwd=root, check=True)
+    return root
 
 
 @pytest.fixture

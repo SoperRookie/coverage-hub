@@ -7,13 +7,13 @@
  * 做四件事：
  *   1. 跑测试并产出各模块 jacoco.exec
  *   2. 由聚合模块产出 jacoco-aggregate/jacoco.xml
- *   3. 把 jacoco.xml 和源码推给 hub（diff 由 hub 比对两版源码生成）—— 看板上「单测覆盖率」
- *      与「新增代码覆盖率」两列就来自这里（hub 停机时只警告，不卡构建）
+ *   3. 把 jacoco.xml 推给 hub，并通知 hub 拉取源码（diff 由 hub 比对两版源码生成）—— 看板上「单测覆盖率」
+ *      与「新增代码覆盖率」两列就来自这里（同步失败时停止，避免发版和源码错位）
  *   4. 归档 class 产物（可选，见下）
  *
  * 【前置】被测项目已加入 integration/maven-aggregate-module 那个聚合模块 ——
  * 这要改研发的 pom。不能改的话删掉 Coverage Report 阶段和 pushUnitCoverage 那一行，
- * uploadSources（源码 + diff）不依赖聚合模块，照样能用；运行期覆盖率也不依赖它，
+ * syncSources（源码 + diff）不依赖聚合模块，照样能用；运行期覆盖率也不依赖它，
  * 见 Jenkinsfile.deploy。
  *
  * 【归档那一步现在是可选的】v1.1.0 起 class 由 agent 的 classDumpDir 在运行期
@@ -38,7 +38,7 @@ pipeline {
         COVHUB_SERVICE  = 'my-service'
         COVHUB_TOKEN_ID = 'covhub-token'
         // 算「新增代码」的基线**版本**。留空由 hub 自动定：服务当前 version → 最近结算的版本
-        // → 最近上传过源码的版本。diff 由 hub 比对两版上传的源码生成，构建节点不需要 git 历史
+        // → 最近有源码的版本。diff 由 hub 比对两版源码生成，构建节点不需要 git 历史
         DIFF_BASE       = ''
     }
 
@@ -51,9 +51,14 @@ pipeline {
         stage('Preparation') {
             steps {
                 script {
-                    env.REVISION = env.BRANCH_NAME.startsWith('v') ?
-                            env.BRANCH_NAME.substring(1) :
-                            env.BRANCH_NAME
+                    // 构建前固定实际 checkout 的提交。分支重复构建时使用提交后缀区分版本。
+                    env.SOURCE_SHA = sh(script: 'git rev-parse --verify HEAD', returnStdout: true).trim()
+                    def release = env.TAG_NAME ?: env.BRANCH_NAME ?: 'build'
+                    // 沿用版本标签。非版本分支每次发布都需要可重现的独立版本名。
+                    def tagBuild = env.TAG_NAME || (release ==~ /v[0-9][A-Za-z0-9._-]*/)
+                    def branchId = release.replaceAll('[^A-Za-z0-9._-]', '-').take(68)
+                    env.REVISION = tagBuild ? release.replaceFirst('^v(?=[0-9])', '') :
+                            "ci-${branchId}-${env.SOURCE_SHA.take(12)}"
                     echo "REVISION=${env.REVISION}"
                     // 构建的显示名就是版本号：Jenkinsfile.deploy 用 copyArtifacts 的
                     // specific(NEW_VERSION) 取产物，它按构建号或显示名找，不设这一句就只能填构建号
@@ -101,19 +106,13 @@ pipeline {
         }
 
         stage('Push to covhub') {
-            // 单测报告 + 源码送给 hub（diff 由 hub 比对源码生成）。版本串必须和发版时 predeploy / retarget 用的
-            // 一致（这里都是 REVISION），否则 hub 找不到对应的快照，新增覆盖永远算不出来。
-            steps {
+            // Hub 先按构建提交同步源码并比对基线，成功后再关联同版单测报告。
                 script {
+                    covhub.syncSources(service: env.COVHUB_SERVICE, version: env.REVISION,
+                                       commit: env.SOURCE_SHA, base: env.DIFF_BASE ?: null,
+                                       tokenCredentialsId: env.COVHUB_TOKEN_ID, failOnError: true)
                     covhub.pushUnitCoverage(service: env.COVHUB_SERVICE, version: env.REVISION,
                                             xml: env.AGGREGATE_XML, tokenCredentialsId: env.COVHUB_TOKEN_ID)
-
-                    // 这一版的源码：hub 独立部署、本机没有源码，报告下钻到行和「新增代码」看全文都靠它。
-                    // 存好之后 hub 拿基线版本的源码和它比对，生成这一版的 diff（新增代码覆盖率的依据）——
-                    // 不在构建节点上 git diff，所以浅克隆、cleanWs 过的工作区、找不到上一版 commit 都没关系。
-                    // 第一次接入时还没有基线，diff 为空属正常，下一版就有了。
-                    covhub.uploadSources(service: env.COVHUB_SERVICE, version: env.REVISION,
-                                         base: env.DIFF_BASE ?: null, tokenCredentialsId: env.COVHUB_TOKEN_ID)
                 }
             }
         }
@@ -144,7 +143,7 @@ pipeline {
 
     post {
         success {
-            echo "单测报告与源码已推给 hub（diff 由 hub 生成）；class 产物已归档（运行期另有 classDumpDir 一路，不依赖这里）。"
+            echo "已通知 Hub 同步源码并上报单测报告（diff 由 hub 生成）；class 产物已归档（运行期另有 classDumpDir 一路，不依赖这里）。"
         }
     }
 }

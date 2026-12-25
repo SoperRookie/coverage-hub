@@ -131,6 +131,7 @@ async function removeProject() {
       </template>
     </template>
     <template #actions>
+      <router-link v-if="!isPool && project?.services.length" :to="{name:'insights',params:{project:name,tab:'graph'}}">服务调用图 ↗</router-link>
       <router-link :to="isPool ? '/unassigned/report' : `/projects/${encodeURIComponent(name)}/report`"><el-button size="small">报表</el-button></router-link>
       <template v-if="!isPool">
         <el-button size="small" type="primary" plain @click="addOpen = true">添加服务</el-button>
@@ -161,7 +162,7 @@ async function removeProject() {
       <div v-if="loading && !data" class="empty">加载中…</div>
       <div v-else-if="!rows.length" class="empty">
         <template v-if="isPool"><b>所有服务都已归入项目</b></template>
-        <template v-else><b>这个项目下还没有服务</b>点右上角「添加服务」从未分组里挑，或登记时用 <code>covhub service add … --project {{ name }}</code>。</template>
+        <template v-else><b>这个项目下还没有服务</b>点右上角「添加服务」从未分组里挑，或到 <router-link :to="{path:'/settings',query:{project:name}}">系统设置登记服务</router-link>。</template>
       </div>
       <template v-else-if="isPool">
         <ServiceTable :rows="rows" mode="unassigned" />
@@ -175,12 +176,12 @@ async function removeProject() {
           </span>
         </div>
       </template>
-      <ServiceTable v-else :rows="rows" mode="project" @remove="remove" />
+      <ServiceTable v-else :rows="rows" mode="project" :project-name="name" @remove="remove" />
     </div>
   </div>
 
   <el-dialog v-model="addOpen" title="本项目包含的服务" width="520px">
-    <p class="muted" style="margin-top: 0">勾上就归入本项目，取消就移出，立即生效。已在别的项目里的服务要先从那边移出才能勾选。要登记新服务用 <code>covhub service add</code>。</p>
+    <p class="muted" style="margin-top: 0">勾上就归入本项目，取消就移出，立即生效。已在别的项目里的服务要先从那边移出才能勾选。如需新建服务，前往 <router-link :to="{path:'/settings',query:{project:name}}">登记服务</router-link>。</p>
     <div v-if="!allServices.length" class="muted">还没有登记任何服务。</div>
     <div v-for="r in allServices" :key="r.name" style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px">
       <el-checkbox :model-value="r.project === name" :disabled="busy.has(r.name) || (!!r.project && r.project !== name)"

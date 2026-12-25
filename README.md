@@ -19,6 +19,10 @@ java、不放配置文件 —— 它们只需要 `curl`（`fetch-classes` 另需
 
 ---
 
+## 首次部署
+
+按 [快速上手](docs/部署与服务接入.md) 从 Docker 或源码启动。登录后在侧栏「系统设置」绑定仓库、设置模型与智能体、调整采集地址和测试洞察开关。已部署环境的文件配置可继续使用，页面保存的同项设置优先。
+
 ## 效果图
 
 本机起了 `tools/seed_demo.py` 灌的两个演示项目、20 个服务（`tools/demo_services.py` 把它们跑成真实 JVM），截图如下。
@@ -144,6 +148,8 @@ tar czf cls.tgz -C /tmp/covhub-classes/order-service .
 covhub-client.sh upload-classes order-service 1.4.3 cls.tgz --retarget
 ```
 
+hub 会先在临时目录解压。压缩包损坏或包内没有 `.class` 文件时，接口返回 HTTP 400，保留旧产物和当前服务配置。
+
 > 落盘的文件名形如 `OrderService.3f2a91c4e8b70d15.class`，指纹就在文件名里 ——
 > 这个目录可以直接当 `classfiles` 用。另一个附带好处：Spring AOP、MyBatis 代理这类
 > **运行时生成的类**在构建产物里根本不存在，只有 agent 见过。
@@ -232,20 +238,48 @@ covhub-client.sh unit-coverage order-service 1.4.3 coverage-report/target/site/j
 
 hub 解析计数器入库（指令 / 分支 / 行 / 类），XML 原文留在 `data/<svc>/unit/<version>/`。
 一个仓库多个服务时一份报告可以落多个服务（HTTP 接口带 `services=a,b`；CLI 与 covhub-client.sh 不支持），或用 `--group <artifactId>`
-只取聚合报告里的一个模块。
+只取聚合报告里的一个模块。多服务上传只要有一个服务失败，接口就返回 HTTP 400 和 `ok: false`，
+各服务的处理结果见 `results`，已成功的服务保留此次上传。
 
-### 2. 新增代码覆盖率：源码传给 hub，diff 由 hub 比对两版源码生成
+模块选择保存在同目录的 `report.json`，重算时沿用。旧报告如果没有这份文件，且 XML 全量计数与入库值不符，
+hub 会跳过该单测报告的重算，保留原明细。此时请用原来的 `--group` 重新上传 XML。
 
-hub 不碰代码仓库，也不要构建节点有 git 历史。流水线在仓库里（checkout 完）一条命令把这一版的源码传上来：
+<a id="git-sources"></a>
+
+### 2. 构建通知与源码同步
+
+流水线在 checkout 后记录本次实际构建的完整 Git SHA。构建完成时发送一条 HTTP POST 通知。
+Hub 第一次为仓库执行 `git clone --mirror`，后续执行增量 `git fetch --prune`，直接从指定
+commit 提取源码。即使分支在构建期间前进，源码仍能和这次构建对齐。只有 Hub 发布好快照后请求才成功。
+单测仍单独提交 JaCoCo XML，已有覆盖率和测试洞察共用这些版本快照。
+
+在「系统设置 → 服务仓库」登记项目和服务，粘贴 HTTPS 地址，私有仓库填写只读用户名和访问令牌，点击「保存绑定 → 测试连接」。同仓多服务分别选择服务，填写各自相对仓库根的模块目录。SSH 可沿用 Hub 已授权的部署密钥。登录令牌由部署脚本自动生成。
+
+同 URL 共用一个镜像。缓存路径相对于 Hub 配置文件，包含完整仓库和历史，必须限制为 Hub 账号读写，
+放在 dataDir 和静态站点之外。流水线只需 Hub 令牌。请勿将仓库密码、令牌写进 URL。
 
 ```bash
-covhub-client.sh upload-sources order-service 1.4.3        # 当前 git 仓库里现打；也可以给现成的 tar.gz / zip
+# checkout 完成时保存 SHA
+SOURCE_SHA=$(git rev-parse --verify HEAD)
+
+# 构建完成后，使用与单测报告、发版一致的唯一版本号
+covhub-client.sh sync-sources order-service 1.4.3 "$SOURCE_SHA"
+# 同仓库多个服务共用一次通知时，也可以直接调用接口
+curl -fsS -X POST -H "X-Covhub-Token: $COVHUB_TOKEN" \
+  "$COVHUB_URL/api/sync-sources?services=order-service,inventory-service&version=1.4.4&commit=$SOURCE_SHA"
 ```
+
+响应里的 `action` 为 `clone`、`fetch` 或 `cached`。同服务、同版本和同提交重复通知会复用快照。
+版本已绑定其他提交时请换新版本号。显式基线用 `--base 1.4.2`，跳过 diff 用 `--no-diff`。
+已同步版本要重新指定基线时用 `diff --from-sources`。构建提交须在 Hub 可拉取的引用历史中。
+仅存在于构建工作区的文件、构建生成代码、子模块内容、Git LFS 实体需要另外处理。
+Hub 无仓库访问权限时，兼容旧的 `upload-sources` 接口，手工导入请使用独立版本号。
 
 hub 存好源码后，拿**基线版本**的源码和它做 `git diff --no-index -M`（识别重命名，挪代码不算新代码），
 得到和流水线 `git diff` 同形的 diff，记下每个源码文件的新增行号；之后**每次运行时快照**都按它算
 「本版本新增行的覆盖」，单测报告到达时也算一份。三个数据（快照、单测 XML、源码）到达顺序不限，
-晚到的会把已有的重算一遍，已归档的版本也会回写。
+晚到的会把已有的重算一遍，已归档的版本也会回写。没有归档且不属于当前周期的旧快照会跳过运行时重算。
+只有文件重命名、内容完全不变时，新增行数为 0。
 
 这样做是因为在构建节点上 `git diff <上一版>..HEAD` 的前提常常不成立：Jenkins `cleanWs` 过的工作区、
 浅克隆、只拉一个 tag，都让 `rev-parse` 找不到上一版的 commit，diff 静默变空。hub 手里按版本存着
@@ -269,7 +303,7 @@ covhub-client.sh diff order-service 1.4.3 --from-sources [--base 1.4.2]
 `covhub-client.sh last-version <svc> --plain | cut -f2` 问上一次结算的版本对应的 commit。
 
 **版本串必须一致**：构建时给的 `version`、发版时 `predeploy` / `retarget` 用的 `version`、快照里记的
-`version` 三处要是同一个字符串，hub 才能把 diff 和快照对上。`upload-sources` / `diff` 的返回体里
+`version` 三处要是同一个字符串，hub 才能把 diff 和快照对上。`sync-sources` / `diff` 的返回体里
 `matchesCurrentVersion` 为 false 就是在提醒这件事。
 
 **diff 里有、报告里没有的源码文件**（被 agent 的 `excludes` 排掉，或不在 `classfiles` 里）会单独列在
@@ -277,7 +311,7 @@ covhub-client.sh diff order-service 1.4.3 --from-sources [--base 1.4.2]
 
 ### 3. 源码还让报告下钻到行、新增代码看整个文件
 
-同一份上传的源码还有第二个用处：hub 独立部署，本机没有源码，JaCoCo 报告和看板都靠它。
+同一份版本源码还有第二个用处：hub 独立部署，本机没有源码，JaCoCo 报告和看板都靠它。
 `upload-sources` 打的是受版本控制的 `.java/.kt/.groovy/.scala`（去掉 `src/test/`），路径相对仓库根。
 hub 存到 `data/<svc>/sources/<版本>/`，按每个文件的 `package` 声明识别源码根（多模块、非标准布局都行），之后：
 
@@ -322,6 +356,7 @@ hub 只收源码文件，配置文件之类即便混进包里也不落盘；`sou
 | `/api/retarget?service=X&version=V[&classfiles=/a,/b][&sourcefiles=/s]` | POST | 更新版本与 class 产物 / 源码路径 |
 | `/api/upload-classes?service=X&version=V[&retarget=1]` | POST | 上传 class 产物压缩包（tar.gz / zip，正文为二进制） |
 | `/api/classes?service=X&version=V` | GET | 把该版本的 class 产物打成 tar.gz 回传 |
+| `/api/sync-sources?service=X&version=V&commit=SHA[&base=B][&diff=skip]` | POST | 构建通知，Hub 按提交拉取源码和计算 diff。同仓多服务可传 `services=a,b` |
 | `/api/upload-sources?service=X&version=V[&base=B][&diff=skip]` | POST | 上传该版本的源码压缩包（tar.gz / zip，正文为二进制），hub 顺带比对基线版本的源码生成这一版的 diff；报告下钻到行、新增代码看全文也靠它。`services=a,b` 可一份落多个服务 |
 | `/api/unit-coverage?service=X&version=V[&group=M]` | POST | 上传单测 jacoco.xml（正文为文件）；`services=a,b` 可一份落多个服务 |
 | `/api/diff?service=X&version=V&from=sources[&base=B]` | POST | 让 hub 比对该版本与基线版本已上传的源码生成 diff（不读正文）；`services=a,b` 可一份落多个服务 |
@@ -409,7 +444,7 @@ OpenAPI 描述内嵌在这个页面里，hub 不单独暴露 JSON 接口。要�
 | 场景 | 怎么带 |
 |---|---|
 | 浏览器看看板 | 打开看板，在弹窗里填令牌 —— 它调 `POST /api/login` 换一个 `HttpOnly` Cookie，之后 API 和报告链接都放行。直接分享出去的报告链接仍可用 `?token=<serve.token>`，hub 种下 Cookie 再跳回干净地址 |
-| `curl` / 流水线 | `-H "X-Covhub-Token: <token>"`（`/api/*` 也认 `?token=`，但会进访问日志，不推荐） |
+| `curl` / 流水线 | `-H "X-Covhub-Token: <token>"`（`/api/*` 也认 `?token=`。hub 访问日志会过滤令牌，但浏览器历史和其他代理仍可能记录 URL） |
 | 客户端脚本 | 设 `COVHUB_TOKEN` 环境变量 |
 
 agent 的 tcpserver 端口和 push 通道的收集端口（`collect.port`）**没有认证**，靠防火墙或安全组限定来源。
@@ -489,7 +524,7 @@ COVHUB_DATABASE_URL=mysql+pymysql://...covhub python covhub.py import services.y
 | `classDumpDir` | 让 agent 把实际加载的 class 落到这个目录（**被测端路径**） |
 | `classfiles` | 出报告用的 class（**hub 上**的路径），必须与运行中的服务是同一份产物。用 `upload-classes --retarget` 传上来会自动指过去 |
 | `reportExcludes` | **报告端过滤**，Ant 风格路径（用 `/`），随时可改重出报告 |
-| `sourcefiles` | 可选，**hub 本机**的源码路径，只在该版本没经 `upload-sources` 传过源码时兜底（且只对当前版本生效）。独立部署推荐流水线按版本上传，见「三、构建期」 |
+| `sourcefiles` | 可选，**hub 本机**的源码路径，只在该版本没经 `upload-sources` 传过源码时兜底（且只对当前版本生效）。独立部署推荐构建通知 Hub 按提交拉取，见「三、构建期」 |
 | `sourceEncoding` | 默认 UTF-8 |
 | `dumpRetry` | 可选，默认 3，服务刚起来时端口可能还没监听 |
 
@@ -582,7 +617,7 @@ data/
     versions/<版本>/             周期结算归档（报告 + exec + merged.exec + manifest.json + incremental.json，后者含新增行附近的源码片段）
     artifacts/<版本>/            经 upload-classes 传上来的 class 产物
     classes/                    按 reportExcludes 过滤后的 class 副本
-    unit/<版本>/                 单测 jacoco.xml + incremental.json
+    unit/<版本>/                 单测 jacoco.xml + report.json + incremental.json
     diff/<版本>.diff、.lines.json  git diff 原文与新增行号
     sources/<版本>/              经 upload-sources 传上来的源码（仓库相对路径 + .roots.json），不经静态路径外发
 ```
@@ -597,10 +632,15 @@ data/
 - **tcpserver 端口与 push 收集端口没有认证。** 生产/共享环境务必用防火墙或安全组限制来源。
 - **上传接口走的是原始正文**，前面有 nginx 的话把 `client_max_body_size` 调到能装下聚合 XML（几十 MB）。
 - **性能开销通常在个位数百分比**，可用于测试环境常驻，但不建议长期挂在生产上。
-- **归档不会被覆盖。** 同名版本已有归档时会自动存成 `<版本>-2`。
+- **归档不会被覆盖。** 同名目录即使缺少 manifest 也会保留，新归档自动存成 `<版本>-2`，依次递增。
+  归档期间会暂存整个周期的报告和 exec 副本，请预留相应磁盘空间。归档发布并成功入库后才会清理原始 exec。
 - **改前端要在开发机构建**：`cd web && npm ci && npm run build`，产物 `web/dist` 和源码一起提交；hub / nginx 机器不需要 Node。
 - **改 covhub-agent 也在开发机构建**：`sh agent/build.sh`，Windows 上是 `powershell -ExecutionPolicy Bypass -File agent\build.ps1`（都要 JDK 9+，两个脚本等价），
   产物 `lib/covhub-agent.jar` 和源码一起提交；
   被测端要重新 `fetch-covhub-agent` 并重启服务才换上新的。它对 JaCoCo 只用反射，换 JaCoCo 版本不用重编。
 - **covhub-agent 不在进程退出时推数据。** 被测服务停掉前的最后一段覆盖率仍然只有 `predeploy` 能留下。
 - **覆盖率不是质量指标。** 它只说明代码被执行过，不说明断言是否有效。分支覆盖率通常比指令覆盖率更有参考价值。
+
+## 测试洞察
+
+通过一级菜单查看 Java Spring API 的静态调用路径，比较两版源码反查受影响接口，结合 JaCoCo 生成和评审测试点。支持内置规则、OpenAI 兼容接口、Ollama 以及本地 Codex、Claude Code、Cursor Agent 执行器。启用与 Git 工作区分析见 [使用手册](docs/TestInsight-使用.md)。

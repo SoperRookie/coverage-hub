@@ -9,6 +9,7 @@ import { pct } from "../ui/colors";
 // 但也可能是配置错了，得让人看见。
 // version 是归档目录名：看历史版本时传下去，源码从那个归档里存的片段取。
 const props = defineProps<{ view: IncView | null; empty: string; service: string; kind: "runtime" | "unit"; version?: string | null; onError: (err: unknown) => boolean }>();
+const emit = defineEmits<{ inspect: [file: string] }>();
 
 // 一次大重构的 diff 能有上千个文件，el-table 不做虚拟滚动，整张表渲染出来要好几秒还卡滚动；
 // 所以这里自己分页 + 按路径筛。排序也自己做（sortable="custom"），不然 el-table 只会排当前这一页
@@ -77,6 +78,7 @@ function missedText(nums: number[]): string {
       <el-table-column type="expand" width="40">
         <template #default="{ row }">
           <div style="padding: 0 8px 0 40px">
+            <el-button class="no-print" size="small" type="primary" link @click="emit('inspect', row.path)">查看此文件影响的 API →</el-button>
             <SourceView :service="service" :kind="kind" :file="row.path" :version="version" :on-error="onError" />
           </div>
         </template>

@@ -191,9 +191,8 @@ covhub dump my-service
 covhub diagnose my-service
 ```
 
-源码（报告下钻到行、新增代码看全文）不在这里传：它和 diff 一样属于构建期，在构建这一版的
-checkout 里跑 `covhub upload-sources my-service "$NEW_VERSION"`（见 `Jenkinsfile.build`）。
-部署节点上通常没有源码。
+源码在构建期由 Hub 同步。构建节点执行 `covhub-client.sh sync-sources my-service "$NEW_VERSION" "$GIT_COMMIT"`，
+提交 SHA 取构建前检出的 HEAD。详见 [Git 仓库绑定](../README.md#git-sources)。
 
 整个脚本没有一行 Python —— 六步都是发给 hub 的 HTTP 请求，前五步任何一步非 2xx 都会因
 `set -e` 中断部署（`diagnose` 总是 200，它的结果要人看）。

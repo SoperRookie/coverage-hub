@@ -105,6 +105,8 @@ def test_jvm_starts_without_hub_then_agent_reconnects(env):
     proc = launch()
     assert proc.stdout.readline().strip() == b"ready"
     assert proc.poll() is None
+    # ready 来自主线程，后台 agent 此时可能还没发起第一次连接。
+    _wait(lambda: "cannot reach" in stderr_of(), what="agent 首次连接失败")
 
     # hub 起来了：agent 自己连上，握手那一次的数据直接落盘
     first = collector()

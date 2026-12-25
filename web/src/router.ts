@@ -10,10 +10,13 @@ export const router = createRouter({
   history: createWebHashHistory(),
   routes: [
     { path: "/", component: Projects },
+    { path: "/settings", component: () => import("./pages/Settings.vue") },
     { path: "/projects/:name", component: ProjectDashboard, props: true },
     { path: "/projects/:name/report", component: ProjectReport, props: true },
     { path: "/unassigned", component: ProjectDashboard, props: { name: "__unassigned" } },
     { path: "/unassigned/report", component: ProjectReport, props: { name: "__unassigned" } },
     { path: "/services/:name", component: ServiceDetail, props: true },
+    { path: "/insights/:project?/:tab(graph|apis|impact|cases|jobs)?", name: "insights",
+      component: () => import("./pages/Insights.vue"), props: true },
   ],
 });

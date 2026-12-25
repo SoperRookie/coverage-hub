@@ -1,0 +1,25 @@
+[Unit]
+Description=Coverage Hub
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=covhub
+Group=covhub
+WorkingDirectory=/opt/coverage-hub
+EnvironmentFile=/var/lib/coverage-hub/hub.env
+Environment=HOME=/var/lib/coverage-hub
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=/opt/coverage-hub/.venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/coverage-hub/.venv/bin/python /opt/coverage-hub/covhub.py -c /var/lib/coverage-hub/covhub.yaml serve --with-watch
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

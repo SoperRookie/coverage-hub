@@ -1,0 +1,27 @@
+name: coverage-hub
+services:
+  hub:
+    image: coverage-hub:local
+    build:
+      context: ../..
+      dockerfile: docs/deploy/Dockerfile
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 90s
+    env_file:
+      - ${HUB_STATE_DIR:-/var/lib/coverage-hub}/hub.env
+    ports:
+      - "${HUB_BIND_IP:-127.0.0.1}:8900:8900"
+      - "${COLLECT_BIND_IP:-127.0.0.1}:6400:6400"
+    volumes:
+      - type: bind
+        source: ${HUB_STATE_DIR:-/var/lib/coverage-hub}
+        target: /var/lib/coverage-hub
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8900/api/health',timeout=4).close()"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 30s

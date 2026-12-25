@@ -6,6 +6,7 @@
 
 from . import config
 from .config import find_service
+from .settings import apply_settings
 from .db import engine, migrate, repo
 from .logbuf import log
 
@@ -31,6 +32,7 @@ def load_runtime(cfg_path):
     cfg = config.load_config(cfg_path)
     prepare_database(cfg)
     cfg["services"] = repo.list_services(cfg)
+    apply_settings(cfg)
     if not cfg["services"] and config.read_config_file(cfg_path).get("services"):
         log("! 数据库里还没有任何服务，而 %s 里有 —— 先跑 covhub import 导入" % cfg_path)
     return cfg

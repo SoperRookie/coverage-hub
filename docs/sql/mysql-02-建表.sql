@@ -1,6 +1,6 @@
--- covhub 2.6 · MySQL 8 建表（表结构自 2.5.0 的迁移 0003 起未变）
--- 与 covhub/db/models.py 及 Alembic 迁移 0001 + 0002 + 0003 完全等价（列、约束、索引、外键均一致）。
--- 最后写入 alembic_version = 0003，之后 hub 启动时的 `covhub db upgrade` 会认为结构已是最新，
+-- covhub MySQL 8 · 0004
+-- 与 covhub/db/models.py 及 Alembic 迁移 0001 + 0002 + 0003 + 0004 完全等价（列、约束、索引、外键均一致）。
+-- 最后写入 alembic_version = 0004，之后 hub 启动时的 `covhub db upgrade` 会认为结构已是最新，
 -- 不会再重复建表；将来升级 covhub 时照常 `covhub db upgrade` 即可。
 --
 -- 用法（在 covhub 库里执行）：
@@ -189,14 +189,62 @@ CREATE TABLE IF NOT EXISTS `diffs` (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='git diff 摘要';
 
 -- ---------------------------------------------------------------------------
--- Alembic 版本标记：告诉 covhub 表结构已经是 0003（2.5.0 加的，到 2.6.0 仍是最新迁移）
--- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS insight_jobs (
+	id VARCHAR(32) NOT NULL,
+	service_id INTEGER NOT NULL,
+	created_at DATETIME NOT NULL,
+	kind VARCHAR(12) NOT NULL,
+	status VARCHAR(12) NOT NULL,
+	head VARCHAR(100) NOT NULL,
+	base VARCHAR(100),
+	scan_id VARCHAR(32),
+	engine VARCHAR(80),
+	runner_id VARCHAR(80),
+	lease VARCHAR(64),
+	expires_at DATETIME,
+	error TEXT,
+	params JSON NOT NULL,
+	CONSTRAINT pk_insight_jobs PRIMARY KEY (id),
+	CONSTRAINT fk_insight_jobs_service_id_services FOREIGN KEY(service_id) REFERENCES services (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_insight_jobs_runner_status ON insight_jobs (runner_id, status);
+
+CREATE INDEX ix_insight_jobs_service_time ON insight_jobs (service_id, created_at);
+
+CREATE TABLE IF NOT EXISTS insight_points (
+	id VARCHAR(32) NOT NULL,
+	job_id VARCHAR(32) NOT NULL,
+	scan_id VARCHAR(32) NOT NULL,
+	revision INTEGER NOT NULL,
+	status VARCHAR(12) NOT NULL,
+	detail JSON NOT NULL,
+	history JSON NOT NULL,
+	CONSTRAINT pk_insight_points PRIMARY KEY (id),
+	CONSTRAINT fk_insight_points_job_id_insight_jobs FOREIGN KEY(job_id) REFERENCES insight_jobs (id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE INDEX ix_insight_points_job ON insight_points (job_id);
+
+CREATE INDEX ix_insight_points_scan ON insight_points (scan_id);
+
+CREATE TABLE IF NOT EXISTS hub_settings (
+    `key` VARCHAR(80) NOT NULL,
+    service_id INTEGER,
+    revision INTEGER NOT NULL,
+    `value` JSON NOT NULL,
+    CONSTRAINT pk_hub_settings PRIMARY KEY (`key`),
+    CONSTRAINT fk_hub_settings_service_id_services FOREIGN KEY (service_id)
+        REFERENCES services(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Alembic 0005
 CREATE TABLE IF NOT EXISTS `alembic_version` (
   `version_num` VARCHAR(32) NOT NULL,
   CONSTRAINT `alembic_version_pkc` PRIMARY KEY (`version_num`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-INSERT INTO `alembic_version` (`version_num`) VALUES ('0003')
-  ON DUPLICATE KEY UPDATE `version_num` = '0003';
+INSERT INTO `alembic_version` (`version_num`) VALUES ('0005')
+  ON DUPLICATE KEY UPDATE `version_num` = '0005';
 
 SET FOREIGN_KEY_CHECKS = 1;

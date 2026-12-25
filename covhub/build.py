@@ -2,6 +2,7 @@
 
 磁盘布局（相对 <dataDir>/<svc>/）：
     unit/<version>/jacoco.xml          单测 XML 原文
+    unit/<version>/report.json         聚合报告选中的模块（null 表示全部）
     unit/<version>/incremental.json    单测的新增代码覆盖明细
     diff/<version>.diff                diff 原文
     diff/<version>.lines.json          {路径: [新增行号]}，行号明细只落磁盘不进库
@@ -17,12 +18,13 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 
 from . import incremental as inc
 from . import sources
 from .db import repo
 from .errors import CovhubError
-from .layout import ensure_dirs, safe_segment, svc_dir
+from .layout import ensure_dirs, publish_directory, safe_segment, svc_dir
 from .logbuf import log
 from .sources import find_source
 
@@ -171,23 +173,41 @@ def store_unit_report(cfg, svc, version, xml_src, group=None):
     version = safe_segment(version)
     root = ensure_dirs(cfg, svc)
     dest_dir = os.path.join(root, "unit", version)
-    os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, "jacoco.xml")
+    group = group or None
     try:
         parsed = inc.parse_jacoco(xml_src, group=group)
     except ValueError as exc:
         raise CovhubError("不是能读的 JaCoCo XML：%s" % exc)
     except Exception as exc:
         raise CovhubError("XML 解析失败：%s" % exc)
-    shutil.copyfile(xml_src, dest)
     summary = inc.summarize_counters(parsed["counters"])
-    result = _incremental(cfg, svc, version, parsed["files"], dest_dir)
-    row = repo.upsert_unit_report(svc["name"], version, summary,
-                                  "unit/%s/jacoco.xml" % version, result)
+    # diff 可能晚于 XML 到达。模块选择与 XML 一起替换，不能只存在 incremental.json 里。
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(dest_dir), prefix=".upload-") as tmp:
+        staged = os.path.join(tmp, "unit")
+        os.mkdir(staged)
+        shutil.copyfile(xml_src, os.path.join(staged, "jacoco.xml"))
+        inc.write_json(os.path.join(staged, "report.json"), {"group": group})
+        result = _incremental(cfg, svc, version, parsed["files"], staged)
+        with publish_directory(staged, dest_dir):
+            row = repo.upsert_unit_report(svc["name"], version, summary,
+                                          "unit/%s/jacoco.xml" % version, result)
     log("%s：收到版本 %s 的单测报告：指令 %.1f%%  分支 %.1f%%  行 %.1f%%%s"
         % (svc["name"], version, summary["instruction"], summary["branch"], summary["line"],
            _inc_text(result)))
     return row, summary, result
+
+
+def unit_files(xml, unit):
+    """重算与源码视图沿用上传时的模块选择。旧版未保存 group 时核对入库计数。"""
+    meta = inc.read_json(os.path.join(os.path.dirname(xml), "report.json"))
+    parsed = inc.parse_jacoco(xml, group=meta["group"] if meta is not None else None)
+    if meta is None:
+        summary = inc.summarize_counters(parsed["counters"])
+        if any(summary[key] != unit[key] for key in ("covered", "total", "branch")):
+            log("  版本 %s 的旧单测报告与全量计数不符，无法确认原模块，跳过重算。请带 group 重新上传"
+                % unit["version"])
+            return None
+    return parsed["files"]
 
 
 # ---- 增量 ----
@@ -271,22 +291,28 @@ def recompute(cfg, svc, version):
     out = {"runtime": None, "unit": None}
 
     snap, archive_dir = repo.latest_snapshot_of_version(svc["name"], version)
-    if snap is not None:
+    if snap is None:
+        log("  版本 %s 还没有运行时快照（构建早于部署是常态），等采集到再算" % version)
+    elif not archive_dir and (svc.get("version") not in (None, version)
+                              or (repo.latest(svc["name"]) or {}).get("id") != snap["id"]):
+        # 直接 retarget、导入旧历史都可能留下没有归档的旧快照。不能借用新版 XML。
+        log("  版本 %s 的快照没有归档，且无法确认属于当前周期，跳过运行时重算" % version)
+    else:
         report_dir = os.path.join(root, archive_dir) if archive_dir else os.path.join(root, "current")
         result = incremental_for_report(cfg, svc, version, report_dir)
         if result is not None:
             repo.update_snapshot_incremental(snap["id"], result["covered"], result["total"], result["pct"])
             out["runtime"] = _brief(result)
-    else:
-        log("  版本 %s 还没有运行时快照（构建早于部署是常态），等采集到再算" % version)
 
     unit = repo.unit_report(svc["name"], version)
     if unit is not None:
         unit_dir = os.path.join(root, "unit", safe_segment(version))
         xml = os.path.join(unit_dir, "jacoco.xml")
         if os.path.isfile(xml):
-            parsed = inc.parse_jacoco(xml)
-            result = _incremental(cfg, svc, version, parsed["files"], unit_dir)
+            files = unit_files(xml, unit)
+            if files is None:
+                return out
+            result = _incremental(cfg, svc, version, files, unit_dir)
             repo.update_unit_incremental(svc["name"], version, result)
             out["unit"] = _brief(result) if result else None
     return out
